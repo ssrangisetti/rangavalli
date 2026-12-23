@@ -67,10 +67,12 @@ function sanitizePoint(raw: unknown): Point | null {
   const x = typeof obj.x === 'number' ? obj.x : Number(obj.x);
   const y = typeof obj.y === 'number' ? obj.y : Number(obj.y);
   if (!Number.isFinite(x) || !Number.isFinite(y)) return null;
-  return {
+  const pt: Point = {
     x: Math.max(-50, Math.min(50, x)),
     y: Math.max(-50, Math.min(50, y)),
   };
+  if (obj.corner === true) pt.corner = true;
+  return pt;
 }
 
 function sanitizeStroke(raw: unknown): Stroke | null {
@@ -122,9 +124,9 @@ export function sanitizeComponent(raw: unknown): MugguComponent | null {
     : undefined;
 
   const gridCols =
-    obj.gridCols === undefined ? undefined : Math.round(finiteNum(obj.gridCols, 5, 1, 19));
+    obj.gridCols === undefined ? undefined : Math.round(finiteNum(obj.gridCols, 5, 1, 29));
   const gridRows =
-    obj.gridRows === undefined ? undefined : Math.round(finiteNum(obj.gridRows, 5, 1, 19));
+    obj.gridRows === undefined ? undefined : Math.round(finiteNum(obj.gridRows, 5, 1, 29));
 
   return {
     id: safeString(obj.id, uid('comp'), 80),
@@ -143,7 +145,7 @@ export function sanitizeComponent(raw: unknown): MugguComponent | null {
           .filter(Boolean)
           .slice(0, 12)
       : [],
-    gridRadius: Math.round(finiteNum(obj.gridRadius, 2, 1, 10)),
+    gridRadius: Math.round(finiteNum(obj.gridRadius, 2, 1, 16)),
     gridCols,
     gridRows,
     defaultSymmetry,
@@ -248,7 +250,7 @@ export function sanitizeDesign(raw: unknown): MugguDesign | null {
   const gridType: GridType = VALID_GRID_TYPES.has(obj.gridType as GridType)
     ? (obj.gridType as GridType)
     : 'straight';
-  const gridSize = Math.round(finiteNum(obj.gridSize, 9, 3, 19));
+  const gridSize = Math.round(finiteNum(obj.gridSize, 9, 3, 29));
   const floorTheme: FloorThemeId = VALID_THEMES.has(obj.floorTheme as FloorThemeId)
     ? (obj.floorTheme as FloorThemeId)
     : 'kavi';

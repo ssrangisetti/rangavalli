@@ -129,6 +129,9 @@ const TELUGU_DIAMOND_PRESETS: { label: string; spec: Required<DiamondSpec> }[] =
   { label: '11×3×3', spec: { n: 11, m: 3, k: 3, step: 2 } },
   { label: '12×4×4', spec: { n: 12, m: 4, k: 4, step: 2 } },
   { label: '13×3×3', spec: { n: 13, m: 3, k: 3, step: 2 } },
+  { label: '15×3×3', spec: { n: 15, m: 3, k: 3, step: 2 } },
+  { label: '24×2×2', spec: { n: 24, m: 2, k: 2, step: 2 } },
+  { label: '25×3×3', spec: { n: 25, m: 3, k: 3, step: 2 } },
   { label: '7×1×1 Madhya', spec: { n: 7, m: 1, k: 1, step: 1 } },
   { label: '9×1×5 Madhya', spec: { n: 9, m: 1, k: 5, step: 1 } },
 ];
@@ -261,7 +264,7 @@ export const MugguStudio: React.FC<MugguStudioProps> = ({
   };
 
   const handleStepN = (delta: number) => {
-    const nextN = Math.max(3, Math.min(19, activeDiamondSpec.n + delta));
+    const nextN = Math.max(3, Math.min(29, activeDiamondSpec.n + delta));
     const step = activeDiamondSpec.step;
     let nextK = activeDiamondSpec.k;
     if (step === 2) {
@@ -1045,7 +1048,7 @@ export const MugguStudio: React.FC<MugguStudioProps> = ({
                     }))
                   }
                 >
-                  {[5, 6, 7, 8, 9, 10, 11, 12, 13, 15].map((n) => (
+                  {[5, 6, 7, 8, 9, 10, 11, 12, 13, 15, 17, 19, 21, 25].map((n) => (
                     <option key={n} value={n}>
                       {n}×{n}
                     </option>

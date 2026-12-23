@@ -66,43 +66,45 @@ export const StrokeSvg: React.FC<StrokeSvgProps> = ({
       ? stroke.fill
       : 'none';
 
-  const useDouble = Boolean(stroke.doubleLine || doubleLineOverride);
+  const hasStrokeOutline = stroke.color !== 'none';
+  const useDouble = hasStrokeOutline && Boolean(stroke.doubleLine || doubleLineOverride);
 
   return (
     <g>
       {resolvedFill !== 'none' && (
         <path d={d} fill={resolvedFill} stroke="none" />
       )}
-      {useDouble ? (
-        <>
-          <path
-            d={d}
-            fill="none"
-            stroke={doubleAccentColor}
-            strokeWidth={sw * 2.15}
-            strokeLinecap="round"
-            strokeLinejoin="round"
-            opacity={0.78}
-          />
+      {hasStrokeOutline &&
+        (useDouble ? (
+          <>
+            <path
+              d={d}
+              fill="none"
+              stroke={doubleAccentColor}
+              strokeWidth={sw * 2.15}
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              opacity={0.78}
+            />
+            <path
+              d={d}
+              fill="none"
+              stroke={strokeColor}
+              strokeWidth={sw * 0.95}
+              strokeLinecap="round"
+              strokeLinejoin="round"
+            />
+          </>
+        ) : (
           <path
             d={d}
             fill="none"
             stroke={strokeColor}
-            strokeWidth={sw * 0.95}
+            strokeWidth={sw}
             strokeLinecap="round"
             strokeLinejoin="round"
           />
-        </>
-      ) : (
-        <path
-          d={d}
-          fill="none"
-          stroke={strokeColor}
-          strokeWidth={sw}
-          strokeLinecap="round"
-          strokeLinejoin="round"
-        />
-      )}
+        ))}
     </g>
   );
 };

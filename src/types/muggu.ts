@@ -41,6 +41,8 @@ export type StrokeKind = 'smooth' | 'polyline' | 'polygon' | 'dot';
 export interface Point {
   x: number;
   y: number;
+  /** Optional sharp cusp/corner point inside a smooth Melika Curve (omitted when smooth) */
+  corner?: boolean;
 }
 
 export interface Stroke {
@@ -154,4 +156,28 @@ export interface SharePayloadV1 {
   muggu?: MugguDesign;
   /** Embedded non-built-in components needed to render a shared muggu */
   bundledComponents?: MugguComponent[];
+}
+
+export type UnderlayBlendMode = 'normal' | 'multiply' | 'invert-screen';
+
+/**
+ * Transient editor-only reference photo underlay behind the dot-grid canvas
+ * for manual symmetry tracing (never serialized into share links or exported SVG/PNG).
+ */
+export interface ReferenceUnderlay {
+  dataUrl: string;
+  /** Optional original uncropped/unwarped photo so user can re-crop or refine dot pins later */
+  sourceDataUrl?: string;
+  visible: boolean;
+  /** 0.08..0.95 */
+  opacity: number;
+  /** Multiplier relative to active canvas grid span (1.0 = fits dot grid) */
+  scale: number;
+  /** Offset in dot-grid units */
+  offsetX: number;
+  offsetY: number;
+  /** Rotation in degrees (-180..180) */
+  rotation: number;
+  /** Paper-removal blend mode: 'multiply' hides white paper on light floors; 'invert-screen' shows bright ink on dark floors */
+  blendMode?: UnderlayBlendMode;
 }

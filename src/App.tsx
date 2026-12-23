@@ -11,6 +11,7 @@ import type {
   DirectStroke,
   MugguComponent,
   MugguDesign,
+  ReferenceUnderlay,
   SharePayloadV1,
 } from './types/muggu';
 import { downloadTextFile } from './utils/exportArtwork';
@@ -81,6 +82,7 @@ export function App() {
     null
   );
   const [builderTarget, setBuilderTarget] = useState<MugguComponent | null>(null);
+  const [builderUnderlay, setBuilderUnderlay] = useState<ReferenceUnderlay | null>(null);
 
   // Share / Import modal state
   const [modalState, setModalState] = useState<{
@@ -432,6 +434,8 @@ export function App() {
           <ComponentBuilder
             initialComponent={builderTarget}
             floorTheme={design.floorTheme}
+            underlay={builderUnderlay}
+            onChangeUnderlay={setBuilderUnderlay}
             onSaveComponent={handleSaveComponent}
             onShareComponent={handleShareComponent}
             onDownloadComponentJson={(comp) => {

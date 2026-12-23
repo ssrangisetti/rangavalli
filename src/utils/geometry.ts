@@ -197,7 +197,7 @@ export function normalizeDiamondSpec(
   fallbackSize = 9
 ): Required<DiamondSpec> {
   const step = spec?.step === 1 ? 1 : 2;
-  const n = Math.max(3, Math.min(19, Math.round(spec?.n ?? fallbackSize)));
+  const n = Math.max(3, Math.min(29, Math.round(spec?.n ?? fallbackSize)));
   const minK = step === 2 ? (n % 2 === 0 ? 2 : 1) : 1;
   let k = Math.max(minK, Math.min(n, Math.round(spec?.k ?? minK)));
   if (step === 2 && (n - k) % 2 !== 0) {
@@ -367,7 +367,11 @@ export function strokeToSvgPath(stroke: Stroke, cellSize: number): string {
   const pts = stroke.points;
   if (!pts || pts.length === 0) return '';
 
-  const scaled = pts.map((p) => ({ x: p.x * cellSize, y: p.y * cellSize }));
+  const scaled = pts.map((p) => ({
+    x: p.x * cellSize,
+    y: p.y * cellSize,
+    corner: Boolean(p.corner),
+  }));
   const fmt = (n: number) => Number(n.toFixed(2));
 
   if (stroke.kind === 'dot') {
@@ -389,86 +393,70 @@ export function strokeToSvgPath(stroke: Stroke, cellSize: number): string {
     return segs.join(' ');
   }
 
-  // Smooth Catmull-Rom spline converted to Cubic Beziers
-  const tension = 1 / 6;
+  // Overshoot-free Centripetal Catmull-Rom spline with optional sharp cusp corners
   const n = scaled.length;
-
-  if (isClosed) {
-    let d = `M ${fmt(scaled[0].x)} ${fmt(scaled[0].y)}`;
-    for (let i = 0; i < n; i++) {
-      const p0 = scaled[(i - 1 + n) % n];
-      const p1 = scaled[i];
-      const p2 = scaled[(i + 1) % n];
-      const p3 = scaled[(i + 2) % n];
-
-      const cp1x = p1.x + (p2.x - p0.x) * tension;
-      const cp1y = p1.y + (p2.y - p0.y) * tension;
-      const cp2x = p2.x - (p3.x - p1.x) * tension;
-      const cp2y = p2.y - (p3.y - p1.y) * tension;
-
-      d += ` C ${fmt(cp1x)} ${fmt(cp1y)}, ${fmt(cp2x)} ${fmt(cp2y)}, ${fmt(p2.x)} ${fmt(p2.y)}`;
-    }
-    return `${d} Z`;
-  }
+  const segCount = isClosed ? n : n - 1;
+  const distRoot = (a: { x: number; y: number }, b: { x: number; y: number }) =>
+    Math.max(1e-3, Math.sqrt(Math.hypot(b.x - a.x, b.y - a.y)));
 
   let d = `M ${fmt(scaled[0].x)} ${fmt(scaled[0].y)}`;
-  for (let i = 0; i < n - 1; i++) {
-    const p0 = scaled[Math.max(0, i - 1)];
+  for (let i = 0; i < segCount; i++) {
     const p1 = scaled[i];
-    const p2 = scaled[i + 1];
-    const p3 = scaled[Math.min(n - 1, i + 2)];
+    const p2 = scaled[(i + 1) % n];
+    const d1 = distRoot(p1, p2);
+    const s1x = (p2.x - p1.x) / d1;
+    const s1y = (p2.y - p1.y) / d1;
 
-    const cp1x = p1.x + (p2.x - p0.x) * tension;
-    const cp1y = p1.y + (p2.y - p0.y) * tension;
-    const cp2x = p2.x - (p3.x - p1.x) * tension;
-    const cp2y = p2.y - (p3.y - p1.y) * tension;
+    const isBreak1 = p1.corner || (!isClosed && i === 0);
+    const isBreak2 = p2.corner || (!isClosed && i === segCount - 1);
+
+    if (isBreak1 && isBreak2) {
+      d += ` L ${fmt(p2.x)} ${fmt(p2.y)}`;
+      continue;
+    }
+
+    let m1x = s1x;
+    let m1y = s1y;
+    if (!isBreak1) {
+      const p0 = scaled[(i - 1 + n) % n];
+      const d0 = distRoot(p0, p1);
+      const s0x = (p1.x - p0.x) / d0;
+      const s0y = (p1.y - p0.y) / d0;
+      const denom = d0 + d1;
+      m1x = (d1 * s0x + d0 * s1x) / denom;
+      m1y = (d1 * s0y + d0 * s1y) / denom;
+    }
+
+    let m2x = s1x;
+    let m2y = s1y;
+    if (!isBreak2) {
+      const p3 = scaled[(i + 2) % n];
+      const d2 = distRoot(p2, p3);
+      const s2x = (p3.x - p2.x) / d2;
+      const s2y = (p3.y - p2.y) / d2;
+      const denom = d1 + d2;
+      m2x = (d2 * s1x + d1 * s2x) / denom;
+      m2y = (d2 * s1y + d1 * s2y) / denom;
+    }
+
+    // Natural zero-curvature tangent at open ends or sharp corners
+    if (isBreak1) {
+      m1x = 1.5 * s1x - 0.5 * m2x;
+      m1y = 1.5 * s1y - 0.5 * m2y;
+    } else if (isBreak2) {
+      m2x = 1.5 * s1x - 0.5 * m1x;
+      m2y = 1.5 * s1y - 0.5 * m1y;
+    }
+
+    const cp1x = p1.x + (d1 / 3) * m1x;
+    const cp1y = p1.y + (d1 / 3) * m1y;
+    const cp2x = p2.x - (d1 / 3) * m2x;
+    const cp2y = p2.y - (d1 / 3) * m2y;
 
     d += ` C ${fmt(cp1x)} ${fmt(cp1y)}, ${fmt(cp2x)} ${fmt(cp2y)}, ${fmt(p2.x)} ${fmt(p2.y)}`;
   }
-  return d;
-}
 
-/**
- * Generates a traditional symmetric teardrop / lotus petal polygon given base and tip points.
- */
-export function createPetalPoints(base: Point, tip: Point, widthRatio = 0.42): Point[] {
-  const dx = tip.x - base.x;
-  const dy = tip.y - base.y;
-  const len = Math.hypot(dx, dy);
-  if (len < 0.05) return [base, tip];
-
-  const ux = dx / len;
-  const uy = dy / len;
-  const px = -uy;
-  const py = ux;
-  const halfW = len * widthRatio;
-
-  const mid1 = { x: base.x + dx * 0.38, y: base.y + dy * 0.38 };
-  const mid2 = { x: base.x + dx * 0.72, y: base.y + dy * 0.72 };
-
-  return [
-    base,
-    { x: mid1.x + px * halfW, y: mid1.y + py * halfW },
-    { x: mid2.x + px * (halfW * 0.62), y: mid2.y + py * (halfW * 0.62) },
-    tip,
-    { x: mid2.x - px * (halfW * 0.62), y: mid2.y - py * (halfW * 0.62) },
-    { x: mid1.x - px * halfW, y: mid1.y - py * halfW },
-  ];
-}
-
-/**
- * Generates a circular/elliptical loop around a dot center (for authentic Melika loops).
- */
-export function createDotLoopPoints(center: Point, radius: number, segments = 8): Point[] {
-  const pts: Point[] = [];
-  for (let i = 0; i < segments; i++) {
-    const a = (i / segments) * Math.PI * 2;
-    pts.push({
-      x: Number((center.x + Math.cos(a) * radius).toFixed(3)),
-      y: Number((center.y + Math.sin(a) * radius).toFixed(3)),
-    });
-  }
-  return pts;
+  return isClosed ? `${d} Z` : d;
 }
 
 /**

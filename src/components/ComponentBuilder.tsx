@@ -1,13 +1,21 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  ArrowDown,
+  ArrowUp,
   Check,
-  Circle,
+  Copy,
   Crosshair,
   Download,
-  Flower2,
+  Eye,
+  Layers,
+  Magnet,
   MousePointer2,
+  Move,
+  PaintBucket,
   PenTool,
+  Pipette,
   RotateCcw,
+  Shapes,
   Share2,
   Sparkles,
   Spline,
@@ -21,13 +29,12 @@ import type {
   FloorThemeId,
   MugguComponent,
   Point,
+  ReferenceUnderlay,
   Stroke,
   SymmetryMode,
 } from '../types/muggu';
 import {
   applySymmetryOpAroundOrigin,
-  createDotLoopPoints,
-  createPetalPoints,
   getSymmetryOps,
   simplifyPoints,
   snapPoint,
@@ -36,10 +43,34 @@ import {
   symmetryOpToSvgTransform,
   uid,
 } from '../utils/geometry';
+import {
+  applyBucketFillToStrokes,
+  computeBucketFillPolygon,
+  createShapePoints,
+  hitTestStroke,
+  loadUnderlayPixelCache,
+  sampleUnderlayColor,
+  snapGridPointToInkRidge,
+  type BuilderShapeKind,
+  type UnderlayPixelCache,
+} from '../utils/traceAssist';
 import { FILL_PALETTE, FLOOR_THEMES, RANGOLI_PALETTE } from '../utils/themes';
 import { ChalkDefs, StrokeSvg } from './MugguRenderer';
+import {
+  ReferenceUnderlayControl,
+  ReferenceUnderlaySvgLayer,
+} from './ReferenceUnderlayControl';
 
-type BuilderTool = 'smooth' | 'polyline' | 'petal' | 'loop' | 'freehand' | 'dot';
+type BuilderTool =
+  | 'select'
+  | 'smooth'
+  | 'polyline'
+  | 'shape'
+  | 'bucket'
+  | 'freehand'
+  | 'dot'
+  | 'eyedropper';
+
 type LocalMirror =
   | 'none'
   | 'mirror-x'
@@ -53,6 +84,8 @@ type LocalMirror =
 interface ComponentBuilderProps {
   initialComponent: MugguComponent | null;
   floorTheme: FloorThemeId;
+  underlay: ReferenceUnderlay | null;
+  onChangeUnderlay: (next: ReferenceUnderlay | null) => void;
   onSaveComponent: (component: MugguComponent, openInStudio: boolean) => void;
   onShareComponent: (component: MugguComponent) => void;
   onDownloadComponentJson: (component: MugguComponent) => void;
@@ -71,6 +104,8 @@ const CATEGORIES: { id: ComponentCategory; label: string }[] = [
 export const ComponentBuilder: React.FC<ComponentBuilderProps> = ({
   initialComponent,
   floorTheme,
+  underlay,
+  onChangeUnderlay,
   onSaveComponent,
   onShareComponent,
   onDownloadComponentJson,
@@ -115,7 +150,11 @@ export const ComponentBuilder: React.FC<ComponentBuilderProps> = ({
 
   // Drawing controls
   const [tool, setTool] = useState<BuilderTool>('smooth');
+  const [prevToolBeforeEyedropper, setPrevToolBeforeEyedropper] = useState<BuilderTool>('smooth');
+  const [shapeKind, setShapeKind] = useState<BuilderShapeKind>('oval');
+  const [eyedropperTarget, setEyedropperTarget] = useState<'fill' | 'stroke'>('fill');
   const [snapStep, setSnapStep] = useState<number>(0.25);
+  const [magneticInkSnap, setMagneticInkSnap] = useState<boolean>(false);
   const [freehandSnapEndpointsOnly, setFreehandSnapEndpointsOnly] = useState<boolean>(true);
   const [localMirror, setLocalMirror] = useState<LocalMirror>('mirror-x');
   const [symOrigin, setSymOrigin] = useState<Point>({ x: 0, y: 0 });
@@ -126,9 +165,37 @@ export const ComponentBuilder: React.FC<ComponentBuilderProps> = ({
   const [closePath, setClosePath] = useState<boolean>(false);
   const [doubleLine, setDoubleLine] = useState<boolean>(false);
 
+  // Underlay interactive alignment & pixel cache
+  const [isMovingPhoto, setIsMovingPhoto] = useState<boolean>(false);
+  const [photoDrag, setPhotoDrag] = useState<{
+    startPt: Point;
+    origOffsetX: number;
+    origOffsetY: number;
+    origRotation: number;
+    rotateMode: boolean;
+  } | null>(null);
+  const [isPeekingPhoto, setIsPeekingPhoto] = useState<boolean>(false);
+  const [pixelCache, setPixelCache] = useState<UnderlayPixelCache | null>(null);
+
+  // Selection & point editing state
+  const [selectedStrokeId, setSelectedStrokeId] = useState<string | null>(null);
+  const [selectedVertexIdx, setSelectedVertexIdx] = useState<number | null>(null);
+  const [vertexDrag, setVertexDrag] = useState<{
+    strokeId: string;
+    vertexIdx: number;
+    snapshotPushed: boolean;
+  } | null>(null);
+  const [bodyDrag, setBodyDrag] = useState<{
+    strokeId: string;
+    startPt: Point;
+    origPoints: Point[];
+    snapshotPushed: boolean;
+  } | null>(null);
+
   // Interactive draft states
   const [draftPoints, setDraftPoints] = useState<Point[]>([]);
   const [hoverPt, setHoverPt] = useState<Point | null>(null);
+  const [hoverInkSnapped, setHoverInkSnapped] = useState<boolean>(false);
   const [dragOrigin, setDragOrigin] = useState<Point | null>(null);
   const [freehandPts, setFreehandPts] = useState<Point[]>([]);
   const [isDrawingFreehand, setIsDrawingFreehand] = useState(false);
@@ -143,19 +210,45 @@ export const ComponentBuilder: React.FC<ComponentBuilderProps> = ({
 
   const svgRef = useRef<SVGSVGElement | null>(null);
 
-  React.useEffect(() => {
+  const showToast = (msg: string) => {
+    setSavedToast(msg);
+    if (savedToastTimerRef.current !== null) {
+      window.clearTimeout(savedToastTimerRef.current);
+    }
+    savedToastTimerRef.current = window.setTimeout(() => setSavedToast(null), 2600);
+  };
+
+  useEffect(() => {
     return () => {
       if (savedToastTimerRef.current !== null) {
         window.clearTimeout(savedToastTimerRef.current);
       }
     };
   }, []);
+
+  // Load offscreen pixel cache whenever reference photo changes (for Eyedropper & Magnetic Ink Snap)
+  useEffect(() => {
+    let cancelled = false;
+    if (!underlay?.dataUrl) {
+      setPixelCache(null);
+      setIsMovingPhoto(false);
+      return;
+    }
+    void loadUnderlayPixelCache(underlay.dataUrl).then((cache) => {
+      if (!cancelled) setPixelCache(cache);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [underlay?.dataUrl]);
+
   const cellSize = 64;
+  const patchSpanDots = Math.max(2, Math.max(patchCols - 1, patchRows - 1));
   const maxHalfDim = Math.max((patchCols - 1) / 2, (patchRows - 1) / 2, 1.5);
   const viewHalf = (maxHalfDim + 0.95) * cellSize;
 
   // Reset editor when user selects a different component to edit/fork
-  React.useEffect(() => {
+  useEffect(() => {
     if (!initialComponent) return;
     setEditingId(initialComponent.builtIn ? uid('comp') : initialComponent.id);
     setName(
@@ -181,6 +274,8 @@ export const ComponentBuilder: React.FC<ComponentBuilderProps> = ({
     setIsDrawingFreehand(false);
     setSymOrigin({ x: 0, y: 0 });
     setIsPickingOrigin(false);
+    setSelectedStrokeId(null);
+    setSelectedVertexIdx(null);
   }, [initialComponent]);
 
   const clampPatchDim = (val: number) => Math.max(1, Math.min(19, Math.round(val)));
@@ -197,8 +292,7 @@ export const ComponentBuilder: React.FC<ComponentBuilderProps> = ({
     if (linkSquarePatch) setPatchCols(r);
   };
 
-  const dots = useMemo(() => {
-    if (!showPatchDots) return [];
+  const allPatchDots = useMemo(() => {
     const arr: Point[] = [];
     const xHalf = (patchCols - 1) / 2;
     const yHalf = (patchRows - 1) / 2;
@@ -211,7 +305,17 @@ export const ComponentBuilder: React.FC<ComponentBuilderProps> = ({
       }
     }
     return arr;
-  }, [patchCols, patchRows, showPatchDots]);
+  }, [patchCols, patchRows]);
+
+  const dots = useMemo(
+    () => (showPatchDots ? allPatchDots : []),
+    [showPatchDots, allPatchDots]
+  );
+
+  const selectedStroke = useMemo(
+    () => strokes.find((s) => s.id === selectedStrokeId) ?? null,
+    [strokes, selectedStrokeId]
+  );
 
   const getLocalMirrorOps = (mode: LocalMirror) => {
     switch (mode) {
@@ -240,8 +344,15 @@ export const ComponentBuilder: React.FC<ComponentBuilderProps> = ({
     }
   };
 
+  const recordUndoSnapshot = () => {
+    setUndoStack((prev) => [
+      ...prev.slice(-24),
+      strokes.map((s) => ({ ...s, points: s.points.map((p) => ({ ...p })) })),
+    ]);
+  };
+
   const pushStrokes = (newStrokes: Stroke[]) => {
-    setUndoStack((prev) => [...prev.slice(-24), strokes]);
+    recordUndoSnapshot();
     setStrokes((prev) => [...prev, ...newStrokes]);
   };
 
@@ -252,21 +363,82 @@ export const ComponentBuilder: React.FC<ComponentBuilderProps> = ({
       id: idx === 0 ? baseStroke.id : uid('st'),
       points: baseStroke.points.map((p) => {
         const tp = applySymmetryOpAroundOrigin(p, op, symOrigin);
-        return { x: Number(tp.x.toFixed(3)), y: Number(tp.y.toFixed(3)) };
+        const out: Point = { x: Number(tp.x.toFixed(3)), y: Number(tp.y.toFixed(3)) };
+        if (p.corner) out.corner = true;
+        return out;
       }),
     }));
     pushStrokes(created);
   };
 
-  const clientToGrid = (e: React.PointerEvent | React.MouseEvent, customSnap?: number): Point => {
+  const updateSelectedStroke = (patch: Partial<Stroke>, recordUndo = true) => {
+    if (!selectedStrokeId) return;
+    if (recordUndo) recordUndoSnapshot();
+    setStrokes((prev) =>
+      prev.map((s) => (s.id === selectedStrokeId ? { ...s, ...patch } : s))
+    );
+  };
+
+  const moveStrokeOrder = (id: string, dir: -1 | 1) => {
+    const idx = strokes.findIndex((s) => s.id === id);
+    const targetIdx = idx + dir;
+    if (idx < 0 || targetIdx < 0 || targetIdx >= strokes.length) return;
+    recordUndoSnapshot();
+    const next = [...strokes];
+    const [item] = next.splice(idx, 1);
+    next.splice(targetIdx, 0, item);
+    setStrokes(next);
+  };
+
+  const deleteStroke = (id: string) => {
+    recordUndoSnapshot();
+    setStrokes((prev) => prev.filter((s) => s.id !== id));
+    if (selectedStrokeId === id) {
+      setSelectedStrokeId(null);
+      setSelectedVertexIdx(null);
+    }
+  };
+
+  const duplicateSelectedStroke = () => {
+    if (!selectedStroke) return;
+    const copy: Stroke = {
+      ...selectedStroke,
+      id: uid('st'),
+      points: selectedStroke.points.map((p) => ({
+        x: Number((p.x + 0.25).toFixed(3)),
+        y: Number((p.y + 0.25).toFixed(3)),
+      })),
+    };
+    pushStrokes([copy]);
+    setSelectedStrokeId(copy.id);
+    setSelectedVertexIdx(null);
+  };
+
+  const clientToRawGrid = (e: React.PointerEvent | React.MouseEvent): Point => {
     const svg = svgRef.current;
     if (!svg) return { x: 0, y: 0 };
     const rect = svg.getBoundingClientRect();
     const nx = ((e.clientX - rect.left) / rect.width) * 2 - 1;
     const ny = ((e.clientY - rect.top) / rect.height) * 2 - 1;
-    const gx = (nx * viewHalf) / cellSize;
-    const gy = (ny * viewHalf) / cellSize;
-    return snapPoint({ x: gx, y: gy }, customSnap ?? snapStep);
+    return {
+      x: (nx * viewHalf) / cellSize,
+      y: (ny * viewHalf) / cellSize,
+    };
+  };
+
+  const clientToGridWithAssist = (
+    e: React.PointerEvent | React.MouseEvent,
+    customSnap?: number,
+    allowInkSnap = true
+  ): { pt: Point; inkSnapped: boolean } => {
+    const raw = clientToRawGrid(e);
+    if (allowInkSnap && magneticInkSnap && pixelCache && underlay?.visible) {
+      const inkPt = snapGridPointToInkRidge(pixelCache, raw, underlay, patchSpanDots, 0.26);
+      if (inkPt.x !== raw.x || inkPt.y !== raw.y) {
+        return { pt: inkPt, inkSnapped: true };
+      }
+    }
+    return { pt: snapPoint(raw, customSnap ?? snapStep), inkSnapped: false };
   };
 
   const freehandEndSnapStep = snapStep > 0 ? snapStep : 0.5;
@@ -292,7 +464,7 @@ export const ComponentBuilder: React.FC<ComponentBuilderProps> = ({
     setDraftPoints([]);
   };
 
-  // Keyboard shortcuts for Melika Curve & Geetha Line drafting (Enter/Space finish, C close loop, Esc cancel, Backspace/Ctrl+Z undo)
+  // Keyboard shortcuts
   const keyHandlerRef = useRef<(e: KeyboardEvent) => void>(() => {});
   keyHandlerRef.current = (e: KeyboardEvent) => {
     const target = e.target as HTMLElement | null;
@@ -305,15 +477,64 @@ export const ComponentBuilder: React.FC<ComponentBuilderProps> = ({
       return;
     }
 
+    if (e.key.toLowerCase() === 'h' && !e.ctrlKey && !e.metaKey && underlay) {
+      setIsPeekingPhoto(true);
+      return;
+    }
+
     if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'z') {
       e.preventDefault();
       handleUndo();
       return;
     }
 
-    if (e.key === 'Escape' && isPickingOrigin) {
+    if (e.key === 'Escape') {
+      if (isPickingOrigin) {
+        e.preventDefault();
+        setIsPickingOrigin(false);
+        return;
+      }
+      if (isMovingPhoto) {
+        e.preventDefault();
+        setIsMovingPhoto(false);
+        return;
+      }
+      if (draftPoints.length > 0) {
+        e.preventDefault();
+        setDraftPoints([]);
+        return;
+      }
+      if (tool === 'eyedropper') {
+        e.preventDefault();
+        setTool(prevToolBeforeEyedropper);
+        return;
+      }
+      if (selectedStrokeId) {
+        setSelectedStrokeId(null);
+        setSelectedVertexIdx(null);
+      }
+      return;
+    }
+
+    if (tool === 'select' && selectedStroke && (e.key === 'Delete' || e.key === 'Backspace')) {
       e.preventDefault();
-      setIsPickingOrigin(false);
+      if (
+        selectedVertexIdx !== null &&
+        selectedStroke.kind !== 'dot' &&
+        selectedStroke.points.length > 2
+      ) {
+        recordUndoSnapshot();
+        setStrokes((prev) =>
+          prev.map((s) =>
+            s.id === selectedStroke.id
+              ? { ...s, points: s.points.filter((_, i) => i !== selectedVertexIdx) }
+              : s
+          )
+        );
+        setSelectedVertexIdx(null);
+      } else {
+        deleteStroke(selectedStroke.id);
+      }
       return;
     }
 
@@ -328,11 +549,6 @@ export const ComponentBuilder: React.FC<ComponentBuilderProps> = ({
         finishMultiPointDraft(true);
         return;
       }
-      if (e.key === 'Escape' && draftPoints.length > 0) {
-        e.preventDefault();
-        setDraftPoints([]);
-        return;
-      }
       if (e.key === 'Backspace' && draftPoints.length > 0) {
         e.preventDefault();
         setDraftPoints((prev) => prev.slice(0, -1));
@@ -341,25 +557,197 @@ export const ComponentBuilder: React.FC<ComponentBuilderProps> = ({
     }
   };
 
-  React.useEffect(() => {
-    const listener = (e: KeyboardEvent) => keyHandlerRef.current(e);
-    window.addEventListener('keydown', listener, true);
-    return () => window.removeEventListener('keydown', listener, true);
+  useEffect(() => {
+    const downListener = (e: KeyboardEvent) => keyHandlerRef.current(e);
+    const upListener = (e: KeyboardEvent) => {
+      if (e.key.toLowerCase() === 'h') {
+        setIsPeekingPhoto(false);
+      }
+    };
+    window.addEventListener('keydown', downListener, true);
+    window.addEventListener('keyup', upListener, true);
+    return () => {
+      window.removeEventListener('keydown', downListener, true);
+      window.removeEventListener('keyup', upListener, true);
+    };
   }, []);
+
+  const handleSvgWheel = (e: React.WheelEvent<SVGSVGElement>) => {
+    if (!isMovingPhoto || !underlay) return;
+    e.preventDefault();
+    const factor = e.deltaY < 0 ? 1.07 : 1 / 1.07;
+    const nextScale = Number(Math.max(0.25, Math.min(12, underlay.scale * factor)).toFixed(3));
+    onChangeUnderlay({ ...underlay, scale: nextScale, visible: true });
+  };
 
   const handlePointerDown = (e: React.PointerEvent<SVGSVGElement>) => {
     if (e.button !== 0) return;
     if (document.activeElement instanceof HTMLElement) {
       document.activeElement.blur();
     }
-    const pt = clientToGrid(e);
+    const rawPt = clientToRawGrid(e);
 
+    // 1. Direct canvas photo pan / Shift-rotate
+    if (isMovingPhoto && underlay) {
+      e.currentTarget.setPointerCapture?.(e.pointerId);
+      setPhotoDrag({
+        startPt: rawPt,
+        origOffsetX: underlay.offsetX,
+        origOffsetY: underlay.offsetY,
+        origRotation: underlay.rotation,
+        rotateMode: e.shiftKey,
+      });
+      return;
+    }
+
+    const { pt } = clientToGridWithAssist(e);
+
+    // 3. Shift temporary symmetry origin
     if (isPickingOrigin) {
       setSymOrigin(pt);
       setIsPickingOrigin(false);
       return;
     }
 
+    // 4. Photo Eyedropper color sampling
+    if (tool === 'eyedropper') {
+      if (!pixelCache || !underlay) {
+        showToast('Load a Trace Photo first to sample colors.');
+        setTool(prevToolBeforeEyedropper);
+        return;
+      }
+      const sampled = sampleUnderlayColor(pixelCache, rawPt, underlay, patchSpanDots);
+      if (sampled) {
+        if (eyedropperTarget === 'fill') {
+          setFillColor(sampled.fillRgba);
+          if (selectedStrokeId) {
+            updateSelectedStroke({ fill: sampled.fillRgba });
+          }
+          showToast(`Sampled fill ${sampled.hex}`);
+        } else {
+          setStrokeColor(sampled.hex);
+          if (selectedStrokeId) {
+            updateSelectedStroke({ color: sampled.hex });
+          }
+          showToast(`Sampled line ${sampled.hex}`);
+        }
+        setTool(prevToolBeforeEyedropper);
+      } else {
+        showToast('Click directly inside the reference photo to sample color.');
+      }
+      return;
+    }
+
+    // 5. Select & Edit Points tool
+    if (tool === 'select') {
+      if (selectedStroke) {
+        // First hit-test existing vertices (Shift+Click toggles Sharp Corner <-> Smooth)
+        for (let i = 0; i < selectedStroke.points.length; i++) {
+          const vp = selectedStroke.points[i];
+          if (Math.hypot(rawPt.x - vp.x, rawPt.y - vp.y) <= 0.24) {
+            setSelectedVertexIdx(i);
+            if (e.shiftKey && selectedStroke.kind !== 'dot') {
+              recordUndoSnapshot();
+              setStrokes((prev) =>
+                prev.map((s) =>
+                  s.id === selectedStroke.id
+                    ? {
+                        ...s,
+                        points: s.points.map((p, idx) =>
+                          idx === i
+                            ? p.corner
+                              ? { x: p.x, y: p.y }
+                              : { x: p.x, y: p.y, corner: true }
+                            : p
+                        ),
+                      }
+                    : s
+                )
+              );
+              return;
+            }
+            e.currentTarget.setPointerCapture?.(e.pointerId);
+            setVertexDrag({ strokeId: selectedStroke.id, vertexIdx: i, snapshotPushed: false });
+            return;
+          }
+        }
+        // Next hit-test segment midpoints to insert a vertex
+        if (selectedStroke.kind !== 'dot' && selectedStroke.points.length >= 2) {
+          const n = selectedStroke.points.length;
+          const segCount = selectedStroke.closed || selectedStroke.kind === 'polygon' ? n : n - 1;
+          for (let i = 0; i < segCount; i++) {
+            const a = selectedStroke.points[i];
+            const b = selectedStroke.points[(i + 1) % n];
+            const mid = { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 };
+            if (Math.hypot(rawPt.x - mid.x, rawPt.y - mid.y) <= 0.18) {
+              recordUndoSnapshot();
+              const insertAt = i + 1;
+              const newPt = { x: Number(mid.x.toFixed(3)), y: Number(mid.y.toFixed(3)) };
+              setStrokes((prev) =>
+                prev.map((s) => {
+                  if (s.id !== selectedStroke.id) return s;
+                  const pts = [...s.points];
+                  pts.splice(insertAt, 0, newPt);
+                  return { ...s, points: pts };
+                })
+              );
+              e.currentTarget.setPointerCapture?.(e.pointerId);
+              setSelectedVertexIdx(insertAt);
+              setVertexDrag({
+                strokeId: selectedStroke.id,
+                vertexIdx: insertAt,
+                snapshotPushed: true,
+              });
+              return;
+            }
+          }
+        }
+      }
+
+      // Hit-test strokes top-to-bottom
+      for (let i = strokes.length - 1; i >= 0; i--) {
+        if (hitTestStroke(rawPt, strokes[i], 0.24)) {
+          const hit = strokes[i];
+          setSelectedStrokeId(hit.id);
+          setSelectedVertexIdx(null);
+          e.currentTarget.setPointerCapture?.(e.pointerId);
+          setBodyDrag({
+            strokeId: hit.id,
+            startPt: pt,
+            origPoints: hit.points.map((p) => ({ ...p })),
+            snapshotPushed: false,
+          });
+          return;
+        }
+      }
+
+      setSelectedStrokeId(null);
+      setSelectedVertexIdx(null);
+      return;
+    }
+
+    // 5b. Paint Bucket (Fill enclosed region formed by any strokes)
+    if (tool === 'bucket') {
+      const res = computeBucketFillPolygon(strokes, rawPt, viewHalf, cellSize, 4.2);
+      if (!res.ok) {
+        showToast(
+          res.reason === 'empty'
+            ? 'Draw enclosing lines or curves first, then click inside to fill.'
+            : res.reason === 'on-line'
+            ? 'Click inside the open area rather than directly on a line.'
+            : 'Area is open — close any gap between strokes to fill.'
+        );
+        return;
+      }
+      recordUndoSnapshot();
+      setStrokes((prev) =>
+        applyBucketFillToStrokes(prev, res, fillColor, getLocalMirrorOps(localMirror), symOrigin)
+      );
+      showToast(fillColor === 'none' ? 'Cleared fill from region' : 'Filled enclosed region!');
+      return;
+    }
+
+    // 6. Accent Dot
     if (tool === 'dot') {
       commitWithMirror({
         id: uid('dot'),
@@ -371,17 +759,19 @@ export const ComponentBuilder: React.FC<ComponentBuilderProps> = ({
       return;
     }
 
-    if (tool === 'petal' || tool === 'loop') {
+    // 7. One-drag shape primitives (oval, circle, spiral)
+    if (tool === 'shape') {
       e.currentTarget.setPointerCapture?.(e.pointerId);
       setDragOrigin(pt);
       setHoverPt(pt);
       return;
     }
 
+    // 9. Freehand
     if (tool === 'freehand') {
       e.currentTarget.setPointerCapture?.(e.pointerId);
       const startPt = freehandSnapEndpointsOnly
-        ? clientToGrid(e, freehandEndSnapStep)
+        ? clientToGridWithAssist(e, freehandEndSnapStep).pt
         : pt;
       setIsDrawingFreehand(true);
       setFreehandPts([startPt]);
@@ -389,7 +779,7 @@ export const ComponentBuilder: React.FC<ComponentBuilderProps> = ({
       return;
     }
 
-    // smooth or polyline: click to add vertices
+    // 10. smooth or polyline: click to add vertices (Shift+Click in Melika Curve adds a sharp corner cusp)
     if (draftPoints.length >= 2) {
       const first = draftPoints[0];
       if (Math.hypot(pt.x - first.x, pt.y - first.y) < 0.22) {
@@ -397,18 +787,102 @@ export const ComponentBuilder: React.FC<ComponentBuilderProps> = ({
         return;
       }
     }
-    setDraftPoints((prev) => [...prev, pt]);
+    const nextPt: Point = tool === 'smooth' && e.shiftKey ? { ...pt, corner: true } : pt;
+    setDraftPoints((prev) => [...prev, nextPt]);
   };
 
   const handlePointerMove = (e: React.PointerEvent<SVGSVGElement>) => {
-    const pt =
+    const rawPt = clientToRawGrid(e);
+
+    if (photoDrag && underlay) {
+      if (photoDrag.rotateMode) {
+        const a0 = Math.atan2(photoDrag.startPt.y - underlay.offsetY, photoDrag.startPt.x - underlay.offsetX);
+        const a1 = Math.atan2(rawPt.y - underlay.offsetY, rawPt.x - underlay.offsetX);
+        const deltaDeg = ((a1 - a0) * 180) / Math.PI;
+        let nextRot = ((photoDrag.origRotation + deltaDeg + 180) % 360 + 360) % 360 - 180;
+        if (nextRot === -180) nextRot = 180;
+        onChangeUnderlay({
+          ...underlay,
+          rotation: Number(nextRot.toFixed(1)),
+          visible: true,
+        });
+      } else {
+        const dx = rawPt.x - photoDrag.startPt.x;
+        const dy = rawPt.y - photoDrag.startPt.y;
+        onChangeUnderlay({
+          ...underlay,
+          offsetX: Number((photoDrag.origOffsetX + dx).toFixed(3)),
+          offsetY: Number((photoDrag.origOffsetY + dy).toFixed(3)),
+          visible: true,
+        });
+      }
+      return;
+    }
+
+    const allowInk = tool !== 'eyedropper' && tool !== 'bucket' && !isMovingPhoto;
+    const { pt, inkSnapped } =
       tool === 'freehand' && freehandSnapEndpointsOnly
-        ? clientToGrid(e, freehandEndSnapStep)
-        : clientToGrid(e);
-    setHoverPt(pt);
+        ? clientToGridWithAssist(e, freehandEndSnapStep, allowInk)
+        : clientToGridWithAssist(e, undefined, allowInk);
+    setHoverPt(
+      isMovingPhoto || tool === 'eyedropper' || tool === 'bucket'
+        ? rawPt
+        : pt
+    );
+    setHoverInkSnapped(inkSnapped);
+
+    if (vertexDrag) {
+      if (!vertexDrag.snapshotPushed) {
+        recordUndoSnapshot();
+        setVertexDrag((prev) => (prev ? { ...prev, snapshotPushed: true } : null));
+      }
+      setStrokes((prev) =>
+        prev.map((s) => {
+          if (s.id !== vertexDrag.strokeId) return s;
+          const nextPts = s.points.map((p, i) =>
+            i === vertexDrag.vertexIdx
+              ? p.corner
+                ? { x: Number(pt.x.toFixed(3)), y: Number(pt.y.toFixed(3)), corner: true }
+                : { x: Number(pt.x.toFixed(3)), y: Number(pt.y.toFixed(3)) }
+              : p
+          );
+          return { ...s, points: nextPts };
+        })
+      );
+      return;
+    }
+
+    if (bodyDrag) {
+      const dx = pt.x - bodyDrag.startPt.x;
+      const dy = pt.y - bodyDrag.startPt.y;
+      if (Math.abs(dx) > 0.001 || Math.abs(dy) > 0.001) {
+        if (!bodyDrag.snapshotPushed) {
+          recordUndoSnapshot();
+          setBodyDrag((prev) => (prev ? { ...prev, snapshotPushed: true } : null));
+        }
+        setStrokes((prev) =>
+          prev.map((s) =>
+            s.id === bodyDrag.strokeId
+              ? {
+                  ...s,
+                  points: bodyDrag.origPoints.map((p) => {
+                    const moved: Point = {
+                      x: Number((p.x + dx).toFixed(3)),
+                      y: Number((p.y + dy).toFixed(3)),
+                    };
+                    if (p.corner) moved.corner = true;
+                    return moved;
+                  }),
+                }
+              : s
+          )
+        );
+      }
+      return;
+    }
 
     if (tool === 'freehand' && isDrawingFreehand) {
-      const movePt = freehandSnapEndpointsOnly ? clientToGrid(e, 0) : pt;
+      const movePt = freehandSnapEndpointsOnly ? rawPt : pt;
       const last = freehandPts[freehandPts.length - 1];
       if (!last || Math.hypot(movePt.x - last.x, movePt.y - last.y) >= 0.06) {
         setFreehandPts((prev) => [...prev, movePt]);
@@ -417,20 +891,33 @@ export const ComponentBuilder: React.FC<ComponentBuilderProps> = ({
   };
 
   const handlePointerUp = (e: React.PointerEvent<SVGSVGElement>) => {
-    const pt = clientToGrid(e);
+    if (photoDrag) {
+      setPhotoDrag(null);
+      return;
+    }
+    if (vertexDrag) {
+      setVertexDrag(null);
+      return;
+    }
+    if (bodyDrag) {
+      setBodyDrag(null);
+      return;
+    }
 
-    if (tool === 'petal' && dragOrigin) {
+    const { pt } = clientToGridWithAssist(e);
+
+    if (tool === 'shape' && dragOrigin) {
       const dist = Math.hypot(pt.x - dragOrigin.x, pt.y - dragOrigin.y);
-      if (dist >= 0.25) {
-        const petalPts = createPetalPoints(dragOrigin, pt, 0.4);
+      if (dist >= 0.16) {
+        const { points: shapePts, smooth, closed } = createShapePoints(shapeKind, dragOrigin, pt);
         commitWithMirror({
-          id: uid('pet'),
-          kind: 'polygon',
-          smooth: true,
-          closed: true,
-          points: petalPts,
+          id: uid('sh'),
+          kind: closed ? 'polygon' : 'smooth',
+          smooth,
+          closed,
+          points: shapePts,
           color: strokeColor,
-          fill: fillColor,
+          fill: closed ? fillColor : 'none',
           width: strokeWidth,
           doubleLine,
         });
@@ -439,29 +926,11 @@ export const ComponentBuilder: React.FC<ComponentBuilderProps> = ({
       return;
     }
 
-    if (tool === 'loop' && dragOrigin) {
-      const dist = Math.max(0.38, Math.hypot(pt.x - dragOrigin.x, pt.y - dragOrigin.y));
-      const loopPts = createDotLoopPoints(dragOrigin, Number(dist.toFixed(2)), 10);
-      commitWithMirror({
-        id: uid('lp'),
-        kind: 'polygon',
-        smooth: true,
-        closed: true,
-        points: loopPts,
-        color: strokeColor,
-        fill: fillColor,
-        width: strokeWidth,
-        doubleLine,
-      });
-      setDragOrigin(null);
-      return;
-    }
-
     if (tool === 'freehand' && isDrawingFreehand) {
       setIsDrawingFreehand(false);
       if (freehandPts.length >= 2) {
         const endPt = freehandSnapEndpointsOnly
-          ? clientToGrid(e, freehandEndSnapStep)
+          ? clientToGridWithAssist(e, freehandEndSnapStep).pt
           : pt;
         const ptsWithEnd = [...freehandPts, endPt];
         const simplified = simplifyPoints(ptsWithEnd, 0.07);
@@ -482,6 +951,29 @@ export const ComponentBuilder: React.FC<ComponentBuilderProps> = ({
     }
   };
 
+  const handleSvgDoubleClick = (e: React.MouseEvent<SVGSVGElement>) => {
+    if (tool === 'select' && selectedStroke && selectedStroke.kind !== 'dot' && selectedStroke.points.length > 2) {
+      const rawPt = clientToRawGrid(e);
+      for (let i = 0; i < selectedStroke.points.length; i++) {
+        const vp = selectedStroke.points[i];
+        if (Math.hypot(rawPt.x - vp.x, rawPt.y - vp.y) <= 0.24) {
+          recordUndoSnapshot();
+          setStrokes((prev) =>
+            prev.map((s) =>
+              s.id === selectedStroke.id
+                ? { ...s, points: s.points.filter((_, idx) => idx !== i) }
+                : s
+            )
+          );
+          setSelectedVertexIdx(null);
+          return;
+        }
+      }
+      return;
+    }
+    finishMultiPointDraft(false);
+  };
+
   const handleUndo = () => {
     if (draftPoints.length > 0) {
       setDraftPoints((prev) => prev.slice(0, -1));
@@ -494,10 +986,14 @@ export const ComponentBuilder: React.FC<ComponentBuilderProps> = ({
   };
 
   const handleClear = () => {
-    if (strokes.length === 0 && draftPoints.length === 0) return;
-    setUndoStack((prev) => [...prev.slice(-24), strokes]);
+    if (strokes.length === 0 && draftPoints.length === 0) {
+      return;
+    }
+    recordUndoSnapshot();
     setStrokes([]);
     setDraftPoints([]);
+    setSelectedStrokeId(null);
+    setSelectedVertexIdx(null);
   };
 
   const buildComponentObject = (): MugguComponent => ({
@@ -524,11 +1020,11 @@ export const ComponentBuilder: React.FC<ComponentBuilderProps> = ({
     if (strokes.length === 0) return;
     const comp = buildComponentObject();
     onSaveComponent(comp, openInStudio);
-    setSavedToast(openInStudio ? 'Saved! Switching to Muggu Studio...' : 'Saved to your Component Library!');
-    if (savedToastTimerRef.current !== null) {
-      window.clearTimeout(savedToastTimerRef.current);
-    }
-    savedToastTimerRef.current = window.setTimeout(() => setSavedToast(null), 2600);
+    showToast(
+      openInStudio
+        ? 'Saved! Switching to Muggu Studio...'
+        : 'Saved to your Component Library!'
+    );
   };
 
   const handleNewBlank = () => {
@@ -546,33 +1042,35 @@ export const ComponentBuilder: React.FC<ComponentBuilderProps> = ({
     setIsDrawingFreehand(false);
     setSymOrigin({ x: 0, y: 0 });
     setIsPickingOrigin(false);
+    setSelectedStrokeId(null);
+    setSelectedVertexIdx(null);
+  };
+
+  const switchTool = (next: BuilderTool) => {
+    finishMultiPointDraft();
+    setIsMovingPhoto(false);
+    if (next === 'eyedropper' && tool !== 'eyedropper') {
+      setPrevToolBeforeEyedropper(tool);
+    }
+    if (next === 'bucket' && fillColor === 'none') {
+      setFillColor(FILL_PALETTE[2]?.hex ?? 'rgba(246, 214, 42, 0.72)');
+    }
+    setTool(next);
   };
 
   // Preview of in-progress drag shape
   const livePreviewStroke: Stroke | null = useMemo(() => {
-    if (tool === 'petal' && dragOrigin && hoverPt) {
-      if (Math.hypot(hoverPt.x - dragOrigin.x, hoverPt.y - dragOrigin.y) < 0.2) return null;
+    if (tool === 'shape' && dragOrigin && hoverPt) {
+      if (Math.hypot(hoverPt.x - dragOrigin.x, hoverPt.y - dragOrigin.y) < 0.14) return null;
+      const { points: shapePts, smooth, closed } = createShapePoints(shapeKind, dragOrigin, hoverPt);
       return {
         id: 'preview',
-        kind: 'polygon',
-        smooth: true,
-        closed: true,
-        points: createPetalPoints(dragOrigin, hoverPt, 0.4),
+        kind: closed ? 'polygon' : 'smooth',
+        smooth,
+        closed,
+        points: shapePts,
         color: strokeColor,
-        fill: fillColor,
-        width: strokeWidth,
-      };
-    }
-    if (tool === 'loop' && dragOrigin && hoverPt) {
-      const r = Math.max(0.38, Math.hypot(hoverPt.x - dragOrigin.x, hoverPt.y - dragOrigin.y));
-      return {
-        id: 'preview',
-        kind: 'polygon',
-        smooth: true,
-        closed: true,
-        points: createDotLoopPoints(dragOrigin, r, 10),
-        color: strokeColor,
-        fill: fillColor,
+        fill: closed ? fillColor : 'none',
         width: strokeWidth,
       };
     }
@@ -598,12 +1096,28 @@ export const ComponentBuilder: React.FC<ComponentBuilderProps> = ({
       };
     }
     return null;
-  }, [tool, dragOrigin, hoverPt, draftPoints, freehandPts, strokeColor, fillColor, strokeWidth, closePath]);
+  }, [
+    tool,
+    shapeKind,
+    dragOrigin,
+    hoverPt,
+    draftPoints,
+    freehandPts,
+    strokeColor,
+    fillColor,
+    strokeWidth,
+    closePath,
+  ]);
 
   const previewOps = getSymmetryOps(previewSym);
   const previewCell = 22;
   const previewSpan = Math.max(5.4, maxHalfDim + previewOffset + 1.4);
   const previewViewHalf = previewSpan * previewCell;
+
+  const isCustomFillSelected =
+    fillColor !== 'none' && !FILL_PALETTE.some((c) => c.hex === fillColor);
+  const isCustomStrokeSelected =
+    strokeColor !== 'inherit' && !RANGOLI_PALETTE.some((c) => c.hex === strokeColor);
 
   return (
     <div className="builder-layout">
@@ -625,7 +1139,7 @@ export const ComponentBuilder: React.FC<ComponentBuilderProps> = ({
           className={`mobile-panel-tab ${mobilePanel === 'preview' ? 'active' : ''}`}
           onClick={() => setMobilePanel('preview')}
         >
-          <Sparkles size={14} /> 4× Preview &amp; Save
+          <Sparkles size={14} /> Preview &amp; Layers
         </button>
       </div>
 
@@ -633,84 +1147,151 @@ export const ComponentBuilder: React.FC<ComponentBuilderProps> = ({
       <aside className={`studio-panel builder-left ${mobilePanel === 'tools' ? 'mobile-active' : ''}`}>
         <div className="panel-header-row">
           <h3>Drawing Tools</h3>
-          <button className="btn-ghost-sm" onClick={handleNewBlank} title="Start a fresh blank component">
-            + Blank
-          </button>
+          <div className="panel-header-actions">
+            <button
+              type="button"
+              className="btn-ghost-sm"
+              onClick={handleNewBlank}
+              title="Start a fresh blank component"
+            >
+              + Blank
+            </button>
+          </div>
         </div>
 
-        <div className="tool-grid">
+        <div className="tool-grid tool-grid-dense">
+          <button
+            className={`tool-tile ${tool === 'select' ? 'active' : ''}`}
+            onClick={() => switchTool('select')}
+            title="Select strokes, drag control points, insert midpoints, or reorder layers"
+          >
+            <MousePointer2 size={16} />
+            <span>Edit Points</span>
+          </button>
           <button
             className={`tool-tile ${tool === 'smooth' ? 'active' : ''}`}
-            onClick={() => {
-              finishMultiPointDraft();
-              setTool('smooth');
-            }}
+            onClick={() => switchTool('smooth')}
           >
-            <Spline size={17} />
+            <Spline size={16} />
             <span>Melika Curve</span>
           </button>
           <button
             className={`tool-tile ${tool === 'polyline' ? 'active' : ''}`}
-            onClick={() => {
-              finishMultiPointDraft();
-              setTool('polyline');
-            }}
+            onClick={() => switchTool('polyline')}
           >
-            <Waypoints size={17} />
+            <Waypoints size={16} />
             <span>Geetha Line</span>
           </button>
           <button
-            className={`tool-tile ${tool === 'petal' ? 'active' : ''}`}
-            onClick={() => {
-              finishMultiPointDraft();
-              setTool('petal');
-            }}
+            className={`tool-tile ${tool === 'shape' ? 'active' : ''}`}
+            onClick={() => switchTool('shape')}
+            title="Drag an Oval, Circle, or Melika Spiral curl"
           >
-            <Flower2 size={17} />
-            <span>Lotus Petal</span>
+            <Shapes size={16} />
+            <span>Shape</span>
           </button>
           <button
-            className={`tool-tile ${tool === 'loop' ? 'active' : ''}`}
-            onClick={() => {
-              finishMultiPointDraft();
-              setTool('loop');
-            }}
+            className={`tool-tile ${tool === 'bucket' ? 'active' : ''}`}
+            onClick={() => switchTool('bucket')}
+            title="Click inside any area enclosed by lines or arcs to fill it cleanly behind outlines"
           >
-            <Circle size={17} />
-            <span>Dot Loop</span>
+            <PaintBucket size={16} />
+            <span>Fill Bucket</span>
           </button>
           <button
             className={`tool-tile ${tool === 'freehand' ? 'active' : ''}`}
-            onClick={() => {
-              finishMultiPointDraft();
-              setTool('freehand');
-            }}
+            onClick={() => switchTool('freehand')}
           >
-            <PenTool size={17} />
+            <PenTool size={16} />
             <span>Freehand</span>
           </button>
           <button
             className={`tool-tile ${tool === 'dot' ? 'active' : ''}`}
-            onClick={() => {
-              finishMultiPointDraft();
-              setTool('dot');
-            }}
+            onClick={() => switchTool('dot')}
           >
-            <Sparkles size={17} />
+            <Sparkles size={16} />
             <span>Accent Dot</span>
           </button>
+          {underlay && (
+            <button
+              className={`tool-tile ${tool === 'eyedropper' ? 'active' : ''}`}
+              onClick={() => switchTool('eyedropper')}
+              title="Sample a Rangoli fill or line color directly from the reference photo"
+            >
+              <Pipette size={16} />
+              <span>Pick Color</span>
+            </button>
+          )}
         </div>
 
+        {/* Sub-selector for Shape primitive */}
+        {tool === 'shape' && (
+          <div className="control-section compact-sub">
+            <label className="control-label">Shape Type</label>
+            <div className="segmented-row compact">
+              {([
+                ['oval', 'Oval'],
+                ['circle', 'Circle'],
+                ['spiral', 'Spiral'],
+              ] as [BuilderShapeKind, string][]).map(([k, lbl]) => (
+                <button
+                  key={k}
+                  type="button"
+                  className={`seg-btn ${shapeKind === k ? 'active' : ''}`}
+                  onClick={() => setShapeKind(k)}
+                >
+                  {lbl}
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
+
+        {/* Sub-selector for Photo Eyedropper */}
+        {tool === 'eyedropper' && (
+          <div className="control-section compact-sub">
+            <label className="control-label">Apply Sampled Photo Color To</label>
+            <div className="segmented-row compact">
+              <button
+                type="button"
+                className={`seg-btn ${eyedropperTarget === 'fill' ? 'active' : ''}`}
+                onClick={() => setEyedropperTarget('fill')}
+              >
+                Rangoli Fill
+              </button>
+              <button
+                type="button"
+                className={`seg-btn ${eyedropperTarget === 'stroke' ? 'active' : ''}`}
+                onClick={() => setEyedropperTarget('stroke')}
+              >
+                Line Color
+              </button>
+            </div>
+          </div>
+        )}
+
         <div className="hint-callout">
-          {tool === 'smooth' && 'Click points around dots for flowing melika muggu curves. Press Enter or Space (or double-click) to finish; press C or click start point to close loop; Esc cancels.'}
-          {tool === 'polyline' && 'Click grid points for crisp straight Geetha Muggu lines. Press Enter or Space (or double-click) to finish; C closes loop; Esc cancels.'}
-          {tool === 'petal' && 'Press at petal base and drag to the tip to craft a symmetric lotus petal.'}
-          {tool === 'loop' && 'Click a dot (or drag outward) to wrap a smooth halo loop around that dot.'}
+          {tool === 'select' &&
+            'Click any stroke to edit. Drag handles to reshape, Shift+Click a handle to toggle Sharp Corner ↔ Smooth, click small + midpoints to add a vertex, or double-click a vertex to remove.'}
+          {tool === 'smooth' &&
+            'Click points in order for overshoot-free S-curves & melika loops (Shift+Click drops a sharp corner/tip). Enter/Space or double-click finishes; C or click start closes loop.'}
+          {tool === 'polyline' &&
+            'Click grid points for crisp straight Geetha lines. Enter/Space finishes; C closes loop; Esc cancels.'}
+          {tool === 'bucket' &&
+            (fillColor === 'none'
+              ? 'No Fill selected — click any filled region to clear its color, or pick a Rangoli fill swatch below.'
+              : 'Click inside any area enclosed by lines or curves to fill it neatly behind your outlines (mirrors with Local Symmetry).')}
+          {tool === 'shape' &&
+            (shapeKind === 'spiral'
+              ? 'Press at the spiral center and drag outward to set radius and curl angle.'
+              : `Press at the ${shapeKind} center and drag outward to set size.`)}
           {tool === 'freehand' &&
             (freehandSnapEndpointsOnly
-              ? 'Hold and draw freely — start & end points snap to the dot grid while the curve flows smoothly unsnapped in between.'
+              ? 'Hold and draw freely — start & end points snap to the dot grid while the curve flows smoothly in between.'
               : 'Hold and draw freely — strokes automatically smooth into flowing chalk lines.')}
           {tool === 'dot' && 'Click anywhere to add a Kumkum or Pasupu decorative bindu dot.'}
+          {tool === 'eyedropper' &&
+            'Click any colored area on the reference photo to sample its exact color.'}
         </div>
 
         <div className="control-section">
@@ -836,8 +1417,8 @@ export const ComponentBuilder: React.FC<ComponentBuilderProps> = ({
                 [3, 3],
                 [4, 4],
                 [5, 5],
-                [6, 4],
-                [8, 8],
+                [7, 7],
+                [9, 9],
               ] as [number, number][]).map(([c, r]) => (
                 <button
                   key={`${c}x${r}`}
@@ -857,7 +1438,22 @@ export const ComponentBuilder: React.FC<ComponentBuilderProps> = ({
         </div>
 
         <div className="control-section">
-          <label className="control-label">Chalk Line Color</label>
+          <div className="slider-header">
+            <label className="control-label">Chalk Line Color</label>
+            {underlay && (
+              <button
+                type="button"
+                className="btn-ghost-xs"
+                onClick={() => {
+                  setEyedropperTarget('stroke');
+                  switchTool('eyedropper');
+                }}
+                title="Pick line color from reference photo"
+              >
+                <Pipette size={11} /> Pick
+              </button>
+            )}
+          </div>
           <div className="swatch-row">
             {RANGOLI_PALETTE.map((c) => {
               const val = c.hex === 'theme' ? 'inherit' : c.hex;
@@ -869,15 +1465,43 @@ export const ComponentBuilder: React.FC<ComponentBuilderProps> = ({
                   style={{
                     background: c.hex === 'theme' ? theme.chalk : c.hex,
                   }}
-                  onClick={() => setStrokeColor(val)}
+                  onClick={() => {
+                    setStrokeColor(val);
+                    if (tool === 'select' && selectedStrokeId) {
+                      updateSelectedStroke({ color: val });
+                    }
+                  }}
                 />
               );
             })}
+            {isCustomStrokeSelected && (
+              <button
+                title={`Sampled ${strokeColor}`}
+                className="color-swatch active"
+                style={{ background: strokeColor }}
+                onClick={() => setStrokeColor(strokeColor)}
+              />
+            )}
           </div>
         </div>
 
         <div className="control-section">
-          <label className="control-label">Rangoli Powder Fill (Petals/Loops)</label>
+          <div className="slider-header">
+            <label className="control-label">Rangoli Powder Fill</label>
+            {underlay && (
+              <button
+                type="button"
+                className="btn-ghost-xs"
+                onClick={() => {
+                  setEyedropperTarget('fill');
+                  switchTool('eyedropper');
+                }}
+                title="Sample fill color directly from reference photo"
+              >
+                <Pipette size={11} /> Pick from Photo
+              </button>
+            )}
+          </div>
           <div className="swatch-row">
             {FILL_PALETTE.map((c) => (
               <button
@@ -887,9 +1511,43 @@ export const ComponentBuilder: React.FC<ComponentBuilderProps> = ({
                 style={{
                   background: c.hex === 'none' ? 'transparent' : c.hex,
                 }}
-                onClick={() => setFillColor(c.hex)}
+                onClick={() => {
+                  setFillColor(c.hex);
+                  if (tool === 'select' && selectedStrokeId) {
+                    updateSelectedStroke({ fill: c.hex, closed: c.hex !== 'none' ? true : selectedStroke?.closed });
+                  }
+                }}
               />
             ))}
+            {isCustomFillSelected && (
+              <button
+                title={`Sampled ${fillColor}`}
+                className="color-swatch active"
+                style={{ background: fillColor }}
+                onClick={() => setFillColor(fillColor)}
+              />
+            )}
+            <label
+              className="color-swatch swatch-custom-picker"
+              title="Choose any custom Rangoli fill color"
+            >
+              <span>+</span>
+              <input
+                type="color"
+                defaultValue="#EAB32E"
+                onChange={(e) => {
+                  const hex = e.target.value;
+                  const r = parseInt(hex.slice(1, 3), 16);
+                  const g = parseInt(hex.slice(3, 5), 16);
+                  const b = parseInt(hex.slice(5, 7), 16);
+                  const nextFill = `rgba(${r}, ${g}, ${b}, 0.8)`;
+                  setFillColor(nextFill);
+                  if (tool === 'select' && selectedStrokeId) {
+                    updateSelectedStroke({ fill: nextFill, closed: true });
+                  }
+                }}
+              />
+            </label>
           </div>
         </div>
 
@@ -923,14 +1581,20 @@ export const ComponentBuilder: React.FC<ComponentBuilderProps> = ({
             max="2.0"
             step="0.1"
             value={strokeWidth}
-            onChange={(e) => setStrokeWidth(parseFloat(e.target.value))}
+            onChange={(e) => {
+              const v = parseFloat(e.target.value);
+              setStrokeWidth(v);
+              if (tool === 'select' && selectedStrokeId) {
+                updateSelectedStroke({ width: v }, false);
+              }
+            }}
           />
         </div>
       </aside>
 
       {/* CENTER: Dot-Grid Component Canvas */}
       <section className="canvas-stage builder-stage">
-        <div className="canvas-toolbar">
+        <div className="canvas-toolbar wrap">
           <div className="toolbar-group">
             <span className="badge-pill">
               <MousePointer2 size={13} /> Anchor (0, 0) • Tip ↑
@@ -938,11 +1602,54 @@ export const ComponentBuilder: React.FC<ComponentBuilderProps> = ({
             <button
               type="button"
               className={`chip-toggle ${isPickingOrigin ? 'active origin-picking' : ''}`}
-              onClick={() => setIsPickingOrigin((v) => !v)}
+              onClick={() => {
+                setIsMovingPhoto(false);
+                setIsPickingOrigin((v) => !v);
+              }}
               title="Click any point on the patch to temporarily shift the symmetry center"
             >
               <Crosshair size={13} /> {isPickingOrigin ? 'Click canvas...' : 'Shift Origin'}
             </button>
+            <ReferenceUnderlayControl
+              underlay={underlay}
+              onChange={onChangeUnderlay}
+              floorTheme={floorTheme}
+              dots={allPatchDots}
+              baseSpanDots={patchSpanDots}
+              maxOffset={Math.max(6, Math.ceil(maxHalfDim + 2))}
+            />
+            {underlay && (
+              <>
+                <button
+                  type="button"
+                  className={`chip-toggle ${isMovingPhoto ? 'active' : ''}`}
+                  onClick={() => {
+                    setIsMovingPhoto((v) => !v);
+                  }}
+                  title="Drag canvas to pan photo · Scroll to zoom · Shift+Drag to rotate"
+                >
+                  <Move size={13} /> {isMovingPhoto ? 'Done Moving' : 'Move Photo'}
+                </button>
+                <button
+                  type="button"
+                  className={`chip-toggle ${magneticInkSnap ? 'active' : ''}`}
+                  onClick={() => setMagneticInkSnap((v) => !v)}
+                  title="Gently snap curve points onto dark ink outlines in the reference photo"
+                >
+                  <Magnet size={13} /> Ink Snap
+                </button>
+                <button
+                  type="button"
+                  className={`chip-toggle ${isPeekingPhoto ? 'active' : ''}`}
+                  onPointerDown={() => setIsPeekingPhoto(true)}
+                  onPointerUp={() => setIsPeekingPhoto(false)}
+                  onPointerLeave={() => setIsPeekingPhoto(false)}
+                  title="Hold (or hold H key) to peek clearly at the reference photo"
+                >
+                  <Eye size={13} /> Peek
+                </button>
+              </>
+            )}
             {(symOrigin.x !== 0 || symOrigin.y !== 0) && (
               <button
                 type="button"
@@ -964,7 +1671,7 @@ export const ComponentBuilder: React.FC<ComponentBuilderProps> = ({
                 onClick={() => finishMultiPointDraft(false)}
                 title="Press Enter or Space to finish, C to close loop, Esc to cancel"
               >
-                <Check size={14} /> Finish Curve ({draftPoints.length}) · Enter
+                <Check size={14} /> Finish ({draftPoints.length}) · Enter
               </button>
             )}
             <button
@@ -989,17 +1696,21 @@ export const ComponentBuilder: React.FC<ComponentBuilderProps> = ({
         <div className="svg-canvas-frame">
           <svg
             ref={svgRef}
-            className="interactive-svg"
+            className={`interactive-svg ${isMovingPhoto ? 'cursor-move-photo' : tool === 'eyedropper' || tool === 'bucket' ? 'cursor-eyedropper' : ''}`}
             viewBox={`${-viewHalf} ${-viewHalf} ${viewHalf * 2} ${viewHalf * 2}`}
+            onWheel={handleSvgWheel}
             onPointerDown={handlePointerDown}
             onPointerMove={handlePointerMove}
             onPointerUp={handlePointerUp}
             onPointerCancel={() => {
+              setPhotoDrag(null);
+              setVertexDrag(null);
+              setBodyDrag(null);
               setDragOrigin(null);
               setIsDrawingFreehand(false);
               setFreehandPts([]);
             }}
-            onDoubleClick={() => finishMultiPointDraft(false)}
+            onDoubleClick={handleSvgDoubleClick}
           >
             <ChalkDefs idPrefix="builder" themeId={floorTheme} />
             <rect
@@ -1008,6 +1719,14 @@ export const ComponentBuilder: React.FC<ComponentBuilderProps> = ({
               width={viewHalf * 2}
               height={viewHalf * 2}
               fill="url(#builder-floor-bg)"
+            />
+
+            <ReferenceUnderlaySvgLayer
+              underlay={underlay}
+              spanPx={patchSpanDots * cellSize}
+              cellSize={cellSize}
+              floorTheme={floorTheme}
+              peeking={isPeekingPhoto}
             />
 
             {/* Subtle center axes */}
@@ -1044,7 +1763,7 @@ export const ComponentBuilder: React.FC<ComponentBuilderProps> = ({
               );
             })}
 
-            {/* Always mark the (0, 0) component anchor (works for both odd & even patches) */}
+            {/* Always mark the (0, 0) component anchor */}
             <circle
               cx={0}
               cy={0}
@@ -1140,6 +1859,73 @@ export const ComponentBuilder: React.FC<ComponentBuilderProps> = ({
               ))}
             </g>
 
+            {/* Selected stroke edit overlay (control handles + midpoint insertion nodes) */}
+            {tool === 'select' && selectedStroke && (
+              <g data-export-ignore="true">
+                {selectedStroke.kind !== 'dot' && (
+                  <path
+                    d={strokeToSvgPath(selectedStroke, cellSize)}
+                    fill="none"
+                    stroke="#EAB32E"
+                    strokeWidth={2}
+                    strokeDasharray="5 4"
+                    pointerEvents="none"
+                  />
+                )}
+                {/* Midpoint insert handles */}
+                {selectedStroke.kind !== 'dot' &&
+                  selectedStroke.points.length >= 2 &&
+                  Array.from({
+                    length:
+                      selectedStroke.closed || selectedStroke.kind === 'polygon'
+                        ? selectedStroke.points.length
+                        : selectedStroke.points.length - 1,
+                  }).map((_, i) => {
+                    const a = selectedStroke.points[i];
+                    const b = selectedStroke.points[(i + 1) % selectedStroke.points.length];
+                    const mx = ((a.x + b.x) / 2) * cellSize;
+                    const my = ((a.y + b.y) / 2) * cellSize;
+                    return (
+                      <circle
+                        key={`mid-${i}`}
+                        cx={mx}
+                        cy={my}
+                        r={4.2}
+                        fill="rgba(234, 179, 46, 0.28)"
+                        stroke="#EAB32E"
+                        strokeWidth={1.3}
+                      />
+                    );
+                  })}
+                {/* Draggable vertex handles (diamonds = sharp corners, circles = smooth) */}
+                {selectedStroke.points.map((p, idx) =>
+                  p.corner ? (
+                    <rect
+                      key={`v-${idx}`}
+                      x={p.x * cellSize - (selectedVertexIdx === idx ? 6 : 4.8)}
+                      y={p.y * cellSize - (selectedVertexIdx === idx ? 6 : 4.8)}
+                      width={selectedVertexIdx === idx ? 12 : 9.6}
+                      height={selectedVertexIdx === idx ? 12 : 9.6}
+                      transform={`rotate(45 ${p.x * cellSize} ${p.y * cellSize})`}
+                      fill={selectedVertexIdx === idx ? '#EAB32E' : '#28A69E'}
+                      stroke="#2C1E18"
+                      strokeWidth={1.8}
+                    />
+                  ) : (
+                    <circle
+                      key={`v-${idx}`}
+                      cx={p.x * cellSize}
+                      cy={p.y * cellSize}
+                      r={selectedVertexIdx === idx ? 7 : 5.5}
+                      fill={selectedVertexIdx === idx ? '#EAB32E' : '#FCF8F0'}
+                      stroke="#2C1E18"
+                      strokeWidth={1.8}
+                    />
+                  )
+                )}
+              </g>
+            )}
+
             {/* In-progress draft + mirror preview around symOrigin */}
             {livePreviewStroke &&
               getLocalMirrorOps(localMirror).map((op, idx) => (
@@ -1163,18 +1949,32 @@ export const ComponentBuilder: React.FC<ComponentBuilderProps> = ({
                 </g>
               ))}
 
-            {/* Draft control nodes */}
-            {draftPoints.map((p, idx) => (
-              <circle
-                key={idx}
-                cx={p.x * cellSize}
-                cy={p.y * cellSize}
-                r={idx === 0 ? 5.5 : 4}
-                fill={idx === 0 ? '#EAB32E' : '#FCF8F0'}
-                stroke="#2C1E18"
-                strokeWidth={1.5}
-              />
-            ))}
+            {/* Draft control nodes (diamonds = sharp corners, circles = smooth) */}
+            {draftPoints.map((p, idx) =>
+              p.corner ? (
+                <rect
+                  key={idx}
+                  x={p.x * cellSize - 4.5}
+                  y={p.y * cellSize - 4.5}
+                  width={9}
+                  height={9}
+                  transform={`rotate(45 ${p.x * cellSize} ${p.y * cellSize})`}
+                  fill={idx === 0 ? '#EAB32E' : '#28A69E'}
+                  stroke="#2C1E18"
+                  strokeWidth={1.5}
+                />
+              ) : (
+                <circle
+                  key={idx}
+                  cx={p.x * cellSize}
+                  cy={p.y * cellSize}
+                  r={idx === 0 ? 5.5 : 4}
+                  fill={idx === 0 ? '#EAB32E' : '#FCF8F0'}
+                  stroke="#2C1E18"
+                  strokeWidth={1.5}
+                />
+              )
+            )}
 
             {/* Freehand snapped start marker */}
             {tool === 'freehand' &&
@@ -1192,15 +1992,15 @@ export const ComponentBuilder: React.FC<ComponentBuilderProps> = ({
                 />
               )}
 
-            {/* Snapped cursor crosshair */}
-            {hoverPt && (
+            {/* Snapped cursor crosshair (teal glow when magnetically locked to ink ridge) */}
+            {hoverPt && !isMovingPhoto && (
               <circle
                 cx={hoverPt.x * cellSize}
                 cy={hoverPt.y * cellSize}
-                r={5.5}
-                fill="none"
-                stroke="#EAB32E"
-                strokeWidth={1.8}
+                r={hoverInkSnapped ? 7 : 5.5}
+                fill={hoverInkSnapped ? 'rgba(40, 166, 158, 0.25)' : 'none'}
+                stroke={hoverInkSnapped ? '#28A69E' : '#EAB32E'}
+                strokeWidth={hoverInkSnapped ? 2.2 : 1.8}
                 pointerEvents="none"
               />
             )}
@@ -1208,18 +2008,206 @@ export const ComponentBuilder: React.FC<ComponentBuilderProps> = ({
         </div>
 
         <div className="canvas-footer-bar">
-          <span>{strokes.length} stroke{strokes.length === 1 ? '' : 's'}</span>
+          <span>
+            {strokes.length} stroke{strokes.length === 1 ? '' : 's'}
+            {isMovingPhoto && ' · Drag to pan · Scroll to zoom · Shift+Drag to rotate'}
+          </span>
           {hoverPt && (
             <span className="coord-pill">
               Dot ({hoverPt.x.toFixed(2)}, {hoverPt.y.toFixed(2)})
+              {hoverInkSnapped ? ' · Ink' : ''}
             </span>
           )}
           {savedToast && <span className="toast-inline">{savedToast}</span>}
         </div>
       </section>
 
-      {/* RIGHT PANEL: Live 4x Cyclic Preview + Component Metadata & Sharing */}
+      {/* RIGHT PANEL: Selected Stroke Inspector + Layers + Live 4x Preview + Metadata */}
       <aside className={`studio-panel builder-right ${mobilePanel === 'preview' ? 'mobile-active' : ''}`}>
+        {/* Selected Stroke Quick Editor */}
+        {selectedStroke && (
+          <div className="selected-stroke-card">
+            <div className="panel-header-row">
+              <h4>Selected Stroke ({selectedStroke.kind})</h4>
+              <div className="panel-header-actions">
+                <button
+                  type="button"
+                  className="btn-icon-xs"
+                  onClick={duplicateSelectedStroke}
+                  title="Duplicate stroke"
+                >
+                  <Copy size={13} />
+                </button>
+                <button
+                  type="button"
+                  className="btn-icon-xs danger"
+                  onClick={() => deleteStroke(selectedStroke.id)}
+                  title="Delete stroke"
+                >
+                  <Trash2 size={13} />
+                </button>
+              </div>
+            </div>
+            {selectedStroke.kind !== 'dot' && (
+              <div className="inline-toggles compact">
+                <label className="check-label">
+                  <input
+                    type="checkbox"
+                    checked={Boolean(selectedStroke.closed || selectedStroke.kind === 'polygon')}
+                    onChange={(e) =>
+                      updateSelectedStroke({
+                        closed: e.target.checked,
+                        kind: e.target.checked && selectedStroke.fill && selectedStroke.fill !== 'none'
+                          ? 'polygon'
+                          : selectedStroke.smooth === false
+                          ? 'polyline'
+                          : 'smooth',
+                      })
+                    }
+                  />
+                  <span>Closed</span>
+                </label>
+                <label className="check-label">
+                  <input
+                    type="checkbox"
+                    checked={selectedStroke.kind === 'smooth' || (selectedStroke.kind === 'polygon' && selectedStroke.smooth !== false)}
+                    onChange={(e) =>
+                      updateSelectedStroke({
+                        smooth: e.target.checked,
+                        kind:
+                          selectedStroke.kind === 'polygon'
+                            ? 'polygon'
+                            : e.target.checked
+                            ? 'smooth'
+                            : 'polyline',
+                      })
+                    }
+                  />
+                  <span>Smooth</span>
+                </label>
+                <label className="check-label">
+                  <input
+                    type="checkbox"
+                    checked={Boolean(selectedStroke.doubleLine)}
+                    onChange={(e) => updateSelectedStroke({ doubleLine: e.target.checked })}
+                  />
+                  <span>Double</span>
+                </label>
+                {selectedVertexIdx !== null && selectedStroke.points[selectedVertexIdx] && (
+                  <button
+                    type="button"
+                    className={`preset-chip ${selectedStroke.points[selectedVertexIdx].corner ? 'active' : ''}`}
+                    onClick={() => {
+                      const vIdx = selectedVertexIdx;
+                      recordUndoSnapshot();
+                      setStrokes((prev) =>
+                        prev.map((s) =>
+                          s.id === selectedStroke.id
+                            ? {
+                                ...s,
+                                points: s.points.map((p, idx) =>
+                                  idx === vIdx
+                                    ? p.corner
+                                      ? { x: p.x, y: p.y }
+                                      : { x: p.x, y: p.y, corner: true }
+                                    : p
+                                ),
+                              }
+                            : s
+                        )
+                      );
+                    }}
+                    title="Toggle selected control point between Sharp Corner and Smooth Curve"
+                  >
+                    {selectedStroke.points[selectedVertexIdx].corner ? '◆ Sharp Tip' : '● Smooth Pt'}
+                  </button>
+                )}
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* Compact Stroke Layer Stack (for Painter's Order: behind/front) */}
+        {strokes.length > 0 && (
+          <div className="builder-layers-box">
+            <div className="panel-header-row">
+              <span className="control-label" style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+                <Layers size={12} /> Stroke Layers ({strokes.length})
+              </span>
+              <span className="control-micro-hint">Top renders in front</span>
+            </div>
+            <div className="builder-layers-list">
+              {[...strokes].reverse().map((s, revIdx) => {
+                const realIdx = strokes.length - 1 - revIdx;
+                const isSel = s.id === selectedStrokeId;
+                return (
+                  <div
+                    key={s.id}
+                    className={`builder-layer-row ${isSel ? 'active' : ''}`}
+                    onClick={() => {
+                      setSelectedStrokeId(s.id);
+                      setSelectedVertexIdx(null);
+                      setTool('select');
+                    }}
+                  >
+                    <span
+                      className="layer-swatch-dot"
+                      style={{
+                        background:
+                          s.fill && s.fill !== 'none'
+                            ? s.fill
+                            : s.color && s.color !== 'inherit'
+                            ? s.color
+                            : theme.chalk,
+                      }}
+                    />
+                    <span className="builder-layer-label">
+                      #{realIdx + 1} {s.color === 'none' ? 'fill' : s.kind} ({s.points.length}pt)
+                    </span>
+                    <div className="layer-row-actions">
+                      <button
+                        type="button"
+                        className="btn-icon-xs"
+                        disabled={realIdx === strokes.length - 1}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          moveStrokeOrder(s.id, 1);
+                        }}
+                        title="Bring forward (draw on top)"
+                      >
+                        <ArrowUp size={11} />
+                      </button>
+                      <button
+                        type="button"
+                        className="btn-icon-xs"
+                        disabled={realIdx === 0}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          moveStrokeOrder(s.id, -1);
+                        }}
+                        title="Send backward (draw behind)"
+                      >
+                        <ArrowDown size={11} />
+                      </button>
+                      <button
+                        type="button"
+                        className="btn-icon-xs danger"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          deleteStroke(s.id);
+                        }}
+                        title="Delete stroke"
+                      >
+                        <Trash2 size={11} />
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        )}
+
         <div className="panel-header-row">
           <h3>Live 4× Cyclic Preview</h3>
           <button

@@ -97,11 +97,13 @@ export const RANGOLI_PALETTE: RangoliColor[] = [
 
 export const FILL_PALETTE: RangoliColor[] = [
   { id: 'none', name: 'No Fill', hex: 'none' },
-  { id: 'kumkum-fill', name: 'Kumkum', hex: 'rgba(214, 59, 41, 0.55)' },
-  { id: 'pasupu-fill', name: 'Pasupu', hex: 'rgba(234, 179, 46, 0.52)' },
-  { id: 'marigold-fill', name: 'Marigold', hex: 'rgba(234, 115, 36, 0.52)' },
-  { id: 'lotus-fill', name: 'Lotus Pink', hex: 'rgba(224, 91, 134, 0.50)' },
-  { id: 'peacock-fill', name: 'Peacock Teal', hex: 'rgba(40, 166, 158, 0.50)' },
-  { id: 'leaf-fill', name: 'Mango Leaf', hex: 'rgba(85, 179, 92, 0.48)' },
-  { id: 'chalk-fill', name: 'Chalk Soft', hex: 'rgba(252, 248, 240, 0.25)' },
+  { id: 'kumkum-fill', name: 'Kumkum', hex: 'rgba(214, 59, 41, 0.65)' },
+  { id: 'pasupu-fill', name: 'Pasupu', hex: 'rgba(246, 214, 42, 0.72)' },
+  { id: 'marigold-fill', name: 'Marigold', hex: 'rgba(242, 134, 24, 0.68)' },
+  { id: 'lotus-fill', name: 'Lotus Pink', hex: 'rgba(224, 52, 136, 0.66)' },
+  { id: 'neeli-fill', name: 'Neeli Sky', hex: 'rgba(28, 174, 232, 0.68)' },
+  { id: 'peacock-fill', name: 'Peacock Teal', hex: 'rgba(40, 166, 158, 0.62)' },
+  { id: 'leaf-fill', name: 'Mango Leaf', hex: 'rgba(62, 170, 62, 0.68)' },
+  { id: 'matti-fill', name: 'Matti Clay Brown', hex: 'rgba(132, 72, 28, 0.75)' },
+  { id: 'chalk-fill', name: 'Muggupindi Cream', hex: 'rgba(252, 248, 240, 0.85)' },
 ];
