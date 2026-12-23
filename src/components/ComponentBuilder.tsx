@@ -1616,6 +1616,13 @@ export const ComponentBuilder: React.FC<ComponentBuilderProps> = ({
               floorTheme={floorTheme}
               dots={allPatchDots}
               baseSpanDots={patchSpanDots}
+              patchCols={patchCols}
+              patchRows={patchRows}
+              onChangePatchSize={(c, r) => {
+                setLinkSquarePatch(c === r);
+                setPatchCols(clampPatchDim(c));
+                setPatchRows(clampPatchDim(r));
+              }}
               maxOffset={Math.max(6, Math.ceil(maxHalfDim + 2))}
             />
             {underlay && (

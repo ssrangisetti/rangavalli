@@ -31,6 +31,10 @@ interface PhotoTracePrepModalProps {
   baseSpanDots: number;
   floorTheme: FloorThemeId;
   initialStep?: 'crop' | 'dots';
+  /** Optional editable patch grid dimensions (Cols × Rows) during the Pin Dots stage */
+  patchCols?: number;
+  patchRows?: number;
+  onChangePatchSize?: (cols: number, rows: number) => void;
   onCancel: () => void;
   onApply: (underlay: ReferenceUnderlay) => void;
 }
@@ -107,6 +111,9 @@ export const PhotoTracePrepModal: React.FC<PhotoTracePrepModalProps> = ({
   baseSpanDots,
   floorTheme,
   initialStep = 'crop',
+  patchCols,
+  patchRows,
+  onChangePatchSize,
   onCancel,
   onApply,
 }) => {
@@ -120,10 +127,34 @@ export const PhotoTracePrepModal: React.FC<PhotoTracePrepModalProps> = ({
     origCrop: NormalizedCropRect;
   } | null>(null);
 
-  const suggestedDots = useMemo(() => buildSuggestedDotOrder(dots), [dots]);
+  const canEditGrid = Boolean(patchCols && patchRows && onChangePatchSize);
+  const [localCols, setLocalCols] = useState<number>(patchCols ?? 5);
+  const [localRows, setLocalRows] = useState<number>(patchRows ?? 5);
+
+  const effectiveDots = useMemo(() => {
+    if (!canEditGrid) return dots;
+    const arr: Point[] = [];
+    const xHalf = (localCols - 1) / 2;
+    const yHalf = (localRows - 1) / 2;
+    for (let r = 0; r < localRows; r++) {
+      for (let c = 0; c < localCols; c++) {
+        arr.push({
+          x: Number((c - xHalf).toFixed(3)),
+          y: Number((r - yHalf).toFixed(3)),
+        });
+      }
+    }
+    return arr;
+  }, [canEditGrid, dots, localCols, localRows]);
+
+  const effectiveSpanDots = canEditGrid
+    ? Math.max(2, Math.max(localCols - 1, localRows - 1))
+    : baseSpanDots;
+
+  const suggestedDots = useMemo(() => buildSuggestedDotOrder(effectiveDots), [effectiveDots]);
   const [pins, setPins] = useState<DotPinPair[]>([]);
   const [activeGridDot, setActiveGridDot] = useState<Point | null>(
-    () => suggestedDots[0] ?? dots[0] ?? null
+    () => suggestedDots[0] ?? effectiveDots[0] ?? null
   );
   const [draggingPinId, setDraggingPinId] = useState<string | null>(null);
   const [showLivePreview, setShowLivePreview] = useState<boolean>(true);
@@ -131,6 +162,32 @@ export const PhotoTracePrepModal: React.FC<PhotoTracePrepModalProps> = ({
 
   const cropFrameRef = useRef<HTMLDivElement | null>(null);
   const photoPinFrameRef = useRef<HTMLDivElement | null>(null);
+
+  const updateLocalGridSize = (nextCols: number, nextRows: number) => {
+    const c = Math.max(2, Math.min(19, Math.round(nextCols)));
+    const r = Math.max(2, Math.min(19, Math.round(nextRows)));
+    setLocalCols(c);
+    setLocalRows(r);
+    const xHalf = (c - 1) / 2;
+    const yHalf = (r - 1) / 2;
+    const nextDots: Point[] = [];
+    for (let row = 0; row < r; row++) {
+      for (let col = 0; col < c; col++) {
+        nextDots.push({
+          x: Number((col - xHalf).toFixed(3)),
+          y: Number((row - yHalf).toFixed(3)),
+        });
+      }
+    }
+    const keptPins = pins.filter((p) => nextDots.some((d) => sameDot(d, p.gridPt)));
+    setPins(keptPins);
+    const nextSuggested = buildSuggestedDotOrder(nextDots);
+    const nextActive =
+      nextSuggested.find((d) => !keptPins.some((p) => sameDot(p.gridPt, d))) ??
+      nextSuggested[0] ??
+      null;
+    setActiveGridDot(nextActive);
+  };
 
   // Escape key dismisses modal
   useEffect(() => {
@@ -177,8 +234,8 @@ export const PhotoTracePrepModal: React.FC<PhotoTracePrepModalProps> = ({
   // Fast live stretched preview (360×360 -> ~6ms) whenever 2+ pins exist
   const liveWarpedPreview = useMemo(() => {
     if (!imgEl || step !== 'dots' || !showLivePreview || pins.length < 2) return null;
-    return buildCroppedAndWarpedUnderlay(imgEl, crop, pins, baseSpanDots, 360);
-  }, [imgEl, step, showLivePreview, pins, crop, baseSpanDots]);
+    return buildCroppedAndWarpedUnderlay(imgEl, crop, pins, effectiveSpanDots, 360);
+  }, [imgEl, step, showLivePreview, pins, crop, effectiveSpanDots]);
 
   const getNormPoint = (el: HTMLElement | null, e: React.PointerEvent): Point => {
     if (!el) return { x: 0.5, y: 0.5 };
@@ -310,8 +367,11 @@ export const PhotoTracePrepModal: React.FC<PhotoTracePrepModalProps> = ({
       onCancel();
       return;
     }
+    if (canEditGrid && (localCols !== patchCols || localRows !== patchRows)) {
+      onChangePatchSize?.(localCols, localRows);
+    }
     const effectivePins = usePins ? pins : [];
-    const res = buildCroppedAndWarpedUnderlay(imgEl, crop, effectivePins, baseSpanDots, 800);
+    const res = buildCroppedAndWarpedUnderlay(imgEl, crop, effectivePins, effectiveSpanDots, 800);
     onApply({
       dataUrl: res.dataUrl,
       sourceDataUrl,
@@ -327,7 +387,7 @@ export const PhotoTracePrepModal: React.FC<PhotoTracePrepModalProps> = ({
 
   // Target Dot Grid SVG framing
   const gridCell = 34;
-  const halfExtent = Math.max(baseSpanDots / 2, 1.5);
+  const halfExtent = Math.max(effectiveSpanDots / 2, 1.5);
   const gridViewHalf = (halfExtent + 1.15) * gridCell;
   const warpKind = liveWarpedPreview?.warpKind ?? getWarpKindForPinCount(pins.length);
   const activeBlend = getDefaultUnderlayBlend(floorTheme);
@@ -471,7 +531,7 @@ export const PhotoTracePrepModal: React.FC<PhotoTracePrepModalProps> = ({
                     disabled={pins.length === 0}
                     onClick={() => {
                       setPins([]);
-                      setActiveGridDot(suggestedDots[0] ?? dots[0] ?? null);
+                      setActiveGridDot(suggestedDots[0] ?? effectiveDots[0] ?? null);
                     }}
                     title="Clear all dot pins"
                   >
@@ -517,7 +577,9 @@ export const PhotoTracePrepModal: React.FC<PhotoTracePrepModalProps> = ({
             {/* RIGHT: Target Canvas Dots + Live Stretched Preview */}
             <div className="prep-pane">
               <div className="prep-pane-header">
-                <strong>Target Canvas Dots ({dots.length})</strong>
+                <strong>
+                  Target Canvas Dots ({canEditGrid ? `${localCols}×${localRows}` : effectiveDots.length})
+                </strong>
                 <button
                   type="button"
                   className={`chip-toggle ${showLivePreview ? 'active' : ''}`}
@@ -528,6 +590,67 @@ export const PhotoTracePrepModal: React.FC<PhotoTracePrepModalProps> = ({
                   <span>Live Stretch</span>
                 </button>
               </div>
+
+              {canEditGrid && (
+                <div className="prep-grid-size-bar">
+                  <div className="prep-grid-steppers">
+                    <span className="prep-grid-dim-label">Cols</span>
+                    <div className="stepper-controls">
+                      <button
+                        type="button"
+                        aria-label="Decrease grid columns"
+                        onClick={() => updateLocalGridSize(localCols - 1, localRows)}
+                      >
+                        −
+                      </button>
+                      <span className="prep-grid-dim-val">{localCols}</span>
+                      <button
+                        type="button"
+                        aria-label="Increase grid columns"
+                        onClick={() => updateLocalGridSize(localCols + 1, localRows)}
+                      >
+                        +
+                      </button>
+                    </div>
+                    <span className="prep-grid-dim-label">Rows</span>
+                    <div className="stepper-controls">
+                      <button
+                        type="button"
+                        aria-label="Decrease grid rows"
+                        onClick={() => updateLocalGridSize(localCols, localRows - 1)}
+                      >
+                        −
+                      </button>
+                      <span className="prep-grid-dim-val">{localRows}</span>
+                      <button
+                        type="button"
+                        aria-label="Increase grid rows"
+                        onClick={() => updateLocalGridSize(localCols, localRows + 1)}
+                      >
+                        +
+                      </button>
+                    </div>
+                  </div>
+                  <div className="patch-quick-chips">
+                    {([
+                      [3, 3],
+                      [4, 4],
+                      [5, 5],
+                      [7, 7],
+                      [9, 9],
+                    ] as [number, number][]).map(([c, r]) => (
+                      <button
+                        key={`${c}x${r}`}
+                        type="button"
+                        className={`preset-chip ${localCols === c && localRows === r ? 'active' : ''}`}
+                        onClick={() => updateLocalGridSize(c, r)}
+                      >
+                        {c}×{r}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
 
               <div className="prep-dots-svg-wrap">
                 <svg
@@ -552,10 +675,10 @@ export const PhotoTracePrepModal: React.FC<PhotoTracePrepModalProps> = ({
                     >
                       <image
                         href={liveWarpedPreview.dataUrl}
-                        x={-(baseSpanDots * gridCell) / 2}
-                        y={-(baseSpanDots * gridCell) / 2}
-                        width={baseSpanDots * gridCell}
-                        height={baseSpanDots * gridCell}
+                        x={-(effectiveSpanDots * gridCell) / 2}
+                        y={-(effectiveSpanDots * gridCell) / 2}
+                        width={effectiveSpanDots * gridCell}
+                        height={effectiveSpanDots * gridCell}
                         preserveAspectRatio="xMidYMid meet"
                       />
                     </g>
@@ -584,13 +707,13 @@ export const PhotoTracePrepModal: React.FC<PhotoTracePrepModalProps> = ({
                   />
 
                   {/* Interactive Chukkalu target dots */}
-                  {dots.map((d, idx) => {
+                  {effectiveDots.map((d, idx) => {
                     const pinIdx = pins.findIndex((p) => sameDot(p.gridPt, d));
                     const isPinned = pinIdx >= 0;
                     const isTarget = activeGridDot ? sameDot(activeGridDot, d) : false;
                     const cx = d.x * gridCell;
                     const cy = d.y * gridCell;
-                    const dotR = dots.length > 100 ? 4.2 : 6.2;
+                    const dotR = effectiveDots.length > 100 ? 4.2 : 6.2;
                     return (
                       <g
                         key={idx}

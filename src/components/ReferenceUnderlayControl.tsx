@@ -19,6 +19,9 @@ interface ReferenceUnderlayControlProps {
   floorTheme?: FloorThemeId;
   dots?: Point[];
   baseSpanDots?: number;
+  patchCols?: number;
+  patchRows?: number;
+  onChangePatchSize?: (cols: number, rows: number) => void;
   maxOffset?: number;
 }
 
@@ -28,6 +31,9 @@ export const ReferenceUnderlayControl: React.FC<ReferenceUnderlayControlProps> =
   floorTheme = 'sandstone',
   dots,
   baseSpanDots,
+  patchCols,
+  patchRows,
+  onChangePatchSize,
   maxOffset = 10,
 }) => {
   const [open, setOpen] = useState(false);
@@ -308,6 +314,9 @@ export const ReferenceUnderlayControl: React.FC<ReferenceUnderlayControlProps> =
           baseSpanDots={baseSpanDots}
           floorTheme={floorTheme}
           initialStep={prepModal.initialStep}
+          patchCols={patchCols}
+          patchRows={patchRows}
+          onChangePatchSize={onChangePatchSize}
           onCancel={() => setPrepModal(null)}
           onApply={(preparedUnderlay) => {
             onChange(preparedUnderlay);
