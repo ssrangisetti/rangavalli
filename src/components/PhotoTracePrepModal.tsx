@@ -390,13 +390,6 @@ export const PhotoTracePrepModal: React.FC<PhotoTracePrepModalProps> = ({
   const halfExtent = Math.max(effectiveSpanDots / 2, 1.5);
   const gridViewHalf = (halfExtent + 1.15) * gridCell;
   const warpKind = liveWarpedPreview?.warpKind ?? getWarpKindForPinCount(pins.length);
-  const activeBlend = getDefaultUnderlayBlend(floorTheme);
-  const previewBlendStyle: React.CSSProperties =
-    activeBlend === 'multiply'
-      ? { mixBlendMode: 'multiply' }
-      : activeBlend === 'invert-screen'
-      ? { mixBlendMode: 'screen', filter: 'invert(1) contrast(1.15)' }
-      : {};
 
   return (
     <div
@@ -669,9 +662,8 @@ export const PhotoTracePrepModal: React.FC<PhotoTracePrepModalProps> = ({
                   {liveWarpedPreview && (
                     <g
                       pointerEvents="none"
-                      opacity={0.58}
+                      opacity={0.62}
                       transform={`scale(${liveWarpedPreview.scale})`}
-                      style={previewBlendStyle}
                     >
                       <image
                         href={liveWarpedPreview.dataUrl}

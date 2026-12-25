@@ -181,12 +181,12 @@ export const ReferenceUnderlayControl: React.FC<ReferenceUnderlayControlProps> =
               )}
 
               <div className="underlay-section-mini">
-                <span className="underlay-mini-label">Paper Removal Mode</span>
+                <span className="underlay-mini-label">Photo Blend Mode</span>
                 <div className="segmented-row compact">
                   {([
+                    ['normal', 'Normal'],
                     ['multiply', 'Paper Off'],
                     ['invert-screen', 'Invert Ink'],
-                    ['normal', 'Normal'],
                   ] as [UnderlayBlendMode, string][]).map(([bm, lbl]) => (
                     <button
                       key={bm}
@@ -351,14 +351,15 @@ export const ReferenceUnderlaySvgLayer: React.FC<ReferenceUnderlaySvgLayerProps>
   const ty = underlay.offsetY * cellSize;
   const transform = `translate(${tx}, ${ty}) rotate(${underlay.rotation}) scale(${underlay.scale})`;
   const blend = underlay.blendMode ?? getDefaultUnderlayBlend(floorTheme);
-  const effectiveOpacity = peeking ? Math.max(0.78, underlay.opacity) : underlay.opacity;
+  const effectiveOpacity = peeking ? Math.max(0.85, underlay.opacity) : underlay.opacity;
 
-  const groupStyle: React.CSSProperties =
-    blend === 'multiply'
-      ? { mixBlendMode: 'multiply' }
-      : blend === 'invert-screen'
-      ? { mixBlendMode: 'screen', filter: 'invert(1) contrast(1.18)' }
-      : {};
+  const groupStyle: React.CSSProperties = peeking
+    ? {}
+    : blend === 'multiply'
+    ? { mixBlendMode: 'multiply' }
+    : blend === 'invert-screen'
+    ? { mixBlendMode: 'screen', filter: 'invert(1) contrast(1.18)' }
+    : {};
 
   return (
     <g

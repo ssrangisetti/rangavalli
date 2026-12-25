@@ -13,8 +13,8 @@ export function isLightFloorTheme(themeId: FloorThemeId): boolean {
   return themeId === 'sandstone';
 }
 
-export function getDefaultUnderlayBlend(themeId: FloorThemeId): UnderlayBlendMode {
-  return isLightFloorTheme(themeId) ? 'multiply' : 'invert-screen';
+export function getDefaultUnderlayBlend(_themeId?: FloorThemeId): UnderlayBlendMode {
+  return 'normal';
 }
 
 function distPointToSegment(p: Point, a: Point, b: Point): number {

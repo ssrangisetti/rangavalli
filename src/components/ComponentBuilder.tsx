@@ -35,6 +35,7 @@ import type {
 } from '../types/muggu';
 import {
   applySymmetryOpAroundOrigin,
+  getMinorSnapTileDots,
   getSymmetryOps,
   simplifyPoints,
   snapPoint,
@@ -154,6 +155,7 @@ export const ComponentBuilder: React.FC<ComponentBuilderProps> = ({
   const [shapeKind, setShapeKind] = useState<BuilderShapeKind>('oval');
   const [eyedropperTarget, setEyedropperTarget] = useState<'fill' | 'stroke'>('fill');
   const [snapStep, setSnapStep] = useState<number>(0.25);
+  const [showSnapDots, setShowSnapDots] = useState<boolean>(true);
   const [magneticInkSnap, setMagneticInkSnap] = useState<boolean>(false);
   const [freehandSnapEndpointsOnly, setFreehandSnapEndpointsOnly] = useState<boolean>(true);
   const [localMirror, setLocalMirror] = useState<LocalMirror>('mirror-x');
@@ -442,6 +444,27 @@ export const ComponentBuilder: React.FC<ComponentBuilderProps> = ({
   };
 
   const freehandEndSnapStep = snapStep > 0 ? snapStep : 0.5;
+  const activeSnapGridStep =
+    snapStep > 0
+      ? snapStep
+      : tool === 'freehand' && freehandSnapEndpointsOnly
+      ? freehandEndSnapStep
+      : 0;
+  const minorSnapPatternId = `builder-snap-${String(activeSnapGridStep).replace('.', '_')}-${floorTheme}`;
+  const minorSnapTileDots = useMemo(
+    () =>
+      showSnapDots && activeSnapGridStep > 0
+        ? getMinorSnapTileDots(activeSnapGridStep, cellSize)
+        : [],
+    [showSnapDots, activeSnapGridStep, cellSize]
+  );
+  const minorGridHalfPx =
+    activeSnapGridStep > 0
+      ? Math.floor((viewHalf / cellSize - 0.12) / activeSnapGridStep) *
+          activeSnapGridStep *
+          cellSize +
+        4
+      : 0;
 
   const finishMultiPointDraft = (forceClose = false) => {
     if (draftPoints.length < 2) {
@@ -1320,7 +1343,22 @@ export const ComponentBuilder: React.FC<ComponentBuilderProps> = ({
         </div>
 
         <div className="control-section">
-          <label className="control-label">Dot-Grid Snap</label>
+          <div className="slider-header">
+            <label className="control-label">Dot-Grid Snap</label>
+            {activeSnapGridStep > 0 && (
+              <label
+                className="mini-check-inline"
+                title="Show minor snap guide dots on the canvas"
+              >
+                <input
+                  type="checkbox"
+                  checked={showSnapDots}
+                  onChange={(e) => setShowSnapDots(e.target.checked)}
+                />
+                <span>Minor dots</span>
+              </label>
+            )}
+          </div>
           <div className="segmented-row">
             {([
               [1, 'Dot'],
@@ -1720,6 +1758,29 @@ export const ComponentBuilder: React.FC<ComponentBuilderProps> = ({
             onDoubleClick={handleSvgDoubleClick}
           >
             <ChalkDefs idPrefix="builder" themeId={floorTheme} />
+            {minorSnapTileDots.length > 0 && (
+              <defs data-export-ignore="true">
+                <pattern
+                  id={minorSnapPatternId}
+                  width={cellSize}
+                  height={cellSize}
+                  x={-cellSize / 8}
+                  y={-cellSize / 8}
+                  patternUnits="userSpaceOnUse"
+                >
+                  {minorSnapTileDots.map((d, idx) => (
+                    <circle
+                      key={idx}
+                      cx={d.cx}
+                      cy={d.cy}
+                      r={d.isHalfStep ? 2.0 : 1.3}
+                      fill={theme.dotColor}
+                      opacity={d.isHalfStep ? 0.62 : 0.45}
+                    />
+                  ))}
+                </pattern>
+              </defs>
+            )}
             <rect
               x={-viewHalf}
               y={-viewHalf}
@@ -1755,6 +1816,20 @@ export const ComponentBuilder: React.FC<ComponentBuilderProps> = ({
               strokeWidth={1.2}
               strokeDasharray="6 6"
             />
+
+            {/* Minor dot-grid snap targets */}
+            {minorSnapTileDots.length > 0 && minorGridHalfPx > 0 && (
+              <rect
+                data-export-ignore="true"
+                x={-minorGridHalfPx}
+                y={-minorGridHalfPx}
+                width={minorGridHalfPx * 2}
+                height={minorGridHalfPx * 2}
+                fill={`url(#${minorSnapPatternId})`}
+                opacity={isPeekingPhoto ? 0.18 : 1}
+                pointerEvents="none"
+              />
+            )}
 
             {/* Chukkalu dots */}
             {dots.map((d, i) => {

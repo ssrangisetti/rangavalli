@@ -359,6 +359,39 @@ export function snapPoint(p: Point, step: number): Point {
   };
 }
 
+export interface MinorSnapTileDot {
+  cx: number;
+  cy: number;
+  isHalfStep: boolean;
+}
+
+/**
+ * Generates minor snap-guide dot coordinates inside a single `cellSize × cellSize`
+ * SVG pattern tile shifted by `(-cellSize/8, -cellSize/8)` so every snap dot stays
+ * strictly inside tile bounds and aligns cleanly with `snapPoint(_, step)`.
+ */
+export function getMinorSnapTileDots(step: number, cellSize: number): MinorSnapTileDot[] {
+  if (step <= 0 || step > 1) return [];
+  const count = Math.round(1 / step);
+  if (count <= 0 || Math.abs(count * step - 1) > 1e-6) return [];
+  const offset = cellSize / 8;
+  const dots: MinorSnapTileDot[] = [];
+  for (let iy = 0; iy < count; iy++) {
+    const uy = iy * step;
+    const isHalfY = Math.abs(uy * 2 - Math.round(uy * 2)) < 1e-6;
+    for (let ix = 0; ix < count; ix++) {
+      const ux = ix * step;
+      const isHalfX = Math.abs(ux * 2 - Math.round(ux * 2)) < 1e-6;
+      dots.push({
+        cx: Number((ux * cellSize + offset).toFixed(2)),
+        cy: Number((uy * cellSize + offset).toFixed(2)),
+        isHalfStep: isHalfX && isHalfY,
+      });
+    }
+  }
+  return dots;
+}
+
 /**
  * Converts a Stroke (in dot-grid units) into an SVG path string scaled by `cellSize`.
  * Uses Catmull-Rom to Cubic Bezier conversion for silky-smooth Melika Muggu loops.
